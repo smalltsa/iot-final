@@ -66,6 +66,10 @@ class AlarmStation:
 
     def step(self):
         v = flat(self.dev.pull("Light-O"))
+        if v:                               # 紅燈先亮，不等電費那條線讀完
+            with self.lock:
+                self.light = int(bool(int(v[0])))
+                self._update()
         low = None
         try:                                # 電費那條線出問題，不能拖到小車警報的燈
             low = flat(self.dev.pull("PowerLow-O"))
@@ -73,13 +77,11 @@ class AlarmStation:
             if time.time() - self._warned > 30:
                 self._warned = time.time()
                 print("[AlarmStation] 讀 PowerLow-O 失敗：", repr(e), flush=True)
-        with self.lock:
-            if v:
-                self.light = int(bool(int(v[0])))
-            if low:
+        if low:
+            with self.lock:
                 self.low = max(0, min(2, int(low[0])))
                 self.known = min(self.known, self.low)      # 餘額恢復了：下次再偏低要重新提醒
-            self._update()
+                self._update()
 
     def press(self):
         """回傳 "ack" = 送出「我來處理」；"low" = 這次是對電費提醒按「知道了」；

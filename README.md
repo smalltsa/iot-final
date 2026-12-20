@@ -3,7 +3,7 @@
 NYCU 物聯網課程（IoTtalk v1）期末專題，第 1 組和第 7 組合併。
 
 TurtleBot3 小車撞到東西，IoTtalk 算出警報等級，現場的紅燈亮，宿舍的 LINE Bot 傳通知。
-人在現場按大按鈕，或在 LINE 回「我來處理」，燈就熄。電費照最近的用量剩不到 7 天份時，旁邊的電費燈會閃。
+人在現場按大按鈕，或在 LINE 回「處理」，燈就熄。電費照最近的用量剩不到 7 天份時，旁邊的電費燈會閃。
 
 ![接線圖](接線圖/IoTtalk接線圖_兩組合併後.png)
 
@@ -15,7 +15,7 @@ TurtleBot3 小車撞到東西，IoTtalk 算出警報等級，現場的紅燈亮�
 
 - 小車、控制台、警報站：已經用真車在 class.iottalk.tw 上跑通。
 - 和 DormBot 的三條線：用模擬小車、Bot 替身和筆電上的警報站在 class.iottalk.tw 全部測過。**還沒接上真的 Bot**。
-- `python test_all.py` 18 項通過。
+- `python test_all.py` 20 項通過。
 
 ## 在電腦上試（不需要車，不會傳 LINE）
 
@@ -30,7 +30,7 @@ Windows 可以直接雙擊 `啟動_電腦測試.cmd`。或開五個終端機：
 python mock_iottalk.py                 # 假 IoTtalk，狀態頁 http://127.0.0.1:9999/tree
 python control_desk.py --no-line       # 控制台，儀表板 http://127.0.0.1:8000/
 python alarm_station.py --mock         # 警報站，燈亮了按 Enter = 按按鈕
-python dormlink.py                     # DormBot 替身，打「我來處理」或「餘額 130」
+python dormlink.py                     # DormBot 替身，打「處理」或「餘額 130」
 python sim_car.py --script demo        # 模擬小車，約 25 秒
 ```
 

@@ -3,7 +3,7 @@
   CarEvent-O  收 [事件編號, 等級, 原因, 狀態]
               等級 2 被擋住、3 疑似碰撞、4 確定碰撞；原因是位元（1 前方太近、2 車身震動、4 沒有前進、8 觸板壓下、16 有照片）
               狀態 1 等待認領、2 現場按鈕已認領、3 LINE 已認領；事件編號 0 = 目前沒有事件
-  CarReply-I  送 [事件編號, 種類]      種類 1 = Bot 收到了、2 = LINE 上有人說「我來處理」
+  CarReply-I  送 [事件編號, 種類]      種類 1 = Bot 收到了、2 = LINE 上有人說要處理
   PowerUse-I  送 [餘額, 過去 7 天平均一天用多少]   警報站的電費燈：剩不到 7 天份就閃，剩不到一半恆亮
 
 放進 DormBot 的寫法：
@@ -24,13 +24,14 @@ on_event 會在 DormLink 自己的執行緒裡被呼叫；同一個狀態只呼�
 
 電腦上當 DormBot 的替身（不傳 LINE，通知印在螢幕上）：
     python dormlink.py --server http://127.0.0.1:9999
-    打「我來處理」或「我來處理 531042」= LINE 認領；打「餘額 130」= 電表送來一筆餘額；打「每天 20」= 改假的每天用量
+    打「處理」或「處理 531042」= LINE 認領；打「餘額 130」= 電表送來一筆餘額；打「每天 20」= 改假的每天用量
 """
 import argparse
+import math
 import re
 import threading
 import time
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 from iot_device import IoTDevice, flat
@@ -49,7 +50,7 @@ def event_text(ev):
     if ev["status"] == 1:
         why = "、".join(name for bit, name in FLAG_NAME if ev["flags"] & bit) or "—"
         return (f"小車警報 {ev['eid']}：等級 {level} {LEVEL_NAME[level]}\n原因：{why}\n"
-                f"回覆「我來處理 {ev['eid']}」，或到現場按紅色按鈕")
+                "回覆「處理」，或到現場按紅色按鈕")
     return f"小車警報 {ev['eid']}：{STATUS_NAME.get(ev['status'], '已處理')}，燈已熄"
 
 
@@ -61,27 +62,31 @@ def photo_url(ev, base):
 
 
 def parse_claim(text):
-    """「我來處理」→ 0；「我來處理 531042」→ 531042；其他文字 → None。"""
-    m = re.fullmatch(r"\s*我來處理\s*#?(\d{1,9})?\s*", text or "")
-    return None if m is None else int(m.group(1) or 0)
+    """訊息裡有「處理」就算認領：「處理」「我來處理」→ 0；後面帶編號「處理 531042」→ 531042；其他文字 → None。
+    「沒空處理」「不要處理」「有人處理了嗎？」這種不算，不然一句問話就把警報燈關掉。"""
+    text = (text or "").replace("处", "處")
+    if "處理" not in text or re.search(r"[不沒別無誰怎][^我，,。！!\s]{0,4}處理|不是我|如何處理|處理(不|費|了?沒|.*[嗎嘛?？])", text):
+        return None
+    m = re.search(r"處理\D{0,3}(\d{6})(?!\d)", text)         # 事件編號都是 6 位數，「處理，10 分鐘後到」不會被當成編號
+    return int(m.group(1)) if m else 0
 
 
 def _seconds(t):
-    """時間可以是 datetime、秒數，或 "2026-12-20 14:00:00" 這種文字。"""
-    if isinstance(t, str):
-        t = datetime.fromisoformat(t.strip().replace("/", "-"))
-    return t.timestamp() if isinstance(t, datetime) else float(t)
+    """時間可以是 datetime、date、秒數（毫秒也可以），或 "2026-12-20 14:00:00" 這種文字。"""
+    if isinstance(t, (str, date)) and not isinstance(t, datetime):
+        t = datetime.fromisoformat(str(t).strip().replace("/", "-"))
+    t = t.timestamp() if isinstance(t, datetime) else float(t)
+    return t / 1000 if t > 1e11 else t
 
 
 def daily_use(rows, days=DAYS):
     """過去 days 天平均一天用多少錢。rows = [(時間, 餘額), ...]，順序不拘。
-    只加「變少」的部分，所以中間儲值過也算得對。紀錄不到一天回傳 0（白天晚上差很多，還不能算平均）。"""
-    r = sorted((_seconds(t), float(b)) for t, b in rows if b is not None)
+    餘額變多的那一段是儲值，看不出用了多少，整段不算。能用的紀錄不到一天回傳 0（白天晚上差很多，還不能算平均）。"""
+    r = sorted(((_seconds(t), float(b)) for t, b in rows if b is not None), key=lambda x: x[0])
     r = [x for x in r if x[0] >= r[-1][0] - days * 86400 - 1]
-    span = (r[-1][0] - r[0][0]) / 86400 if r else 0
-    if span < 1:
-        return 0.0
-    return round(sum(max(0.0, a[1] - b[1]) for a, b in zip(r, r[1:])) / span, 2)
+    parts = [(b[0] - a[0], a[1] - b[1]) for a, b in zip(r, r[1:]) if b[1] <= a[1]]      # (過了幾秒, 用了多少錢)
+    span = sum(t for t, _ in parts) / 86400
+    return round(sum(used for _, used in parts) / span, 2) if span >= 1 else 0.0
 
 
 def power_level(balance, daily):
@@ -104,6 +109,7 @@ class DormLink:
         self.claim_s, self.resend_s = claim_s, resend_s
         self.event = None           # 最新一筆事件 dict(eid, level, flags, status)
         self._claim = None          # [事件編號, 重送到什麼時候, 上次送的時間]
+        self._todo = None           # 還沒推播成功的事件 [事件, 還能試幾次, 下次什麼時候試]
         self.power_resend_s = power_resend_s
         self._power, self._power_sent_t = None, float("-inf")       # [餘額, 一天用多少]、上次送的時間
         self._power_level = 0       # 上一次的電費等級（變嚴重才回傳提醒文字）
@@ -112,10 +118,6 @@ class DormLink:
 
     def start(self, tries=None):
         self.dev.register(tries=tries)
-        try:
-            self.dev.pull("CarEvent-O")      # 上一次留下的舊事件不算，免得 Bot 重開就再推播一次
-        except Exception as e:
-            print("[DormLink] 讀 CarEvent-O 失敗：", repr(e), flush=True)
         threading.Thread(target=self._loop, daemon=True).start()
 
     def stop(self):
@@ -140,7 +142,9 @@ class DormLink:
                     self.event = self._claim = None
                 else:
                     ev = dict(eid=eid, level=level, flags=flags, status=status)
-                    if ev != self.event:
+                    # 等待認領的一定推播（Bot 重開時警報還沒處理也會再推一次：多一則比漏掉好）；
+                    # 「已處理」只有這次開著的時候推播過那一筆才說，免得 Bot 一開就講上次的事
+                    if ev != self.event and (status == 1 or self.event and self.event["eid"] == eid):
                         fire = dict(ev)
                     self.event = ev
                     if self._claim and (self._claim[0] != eid or status != 1):
@@ -152,10 +156,21 @@ class DormLink:
                 elif now - self._claim[2] >= self.resend_s:      # 認領可能被別的資料蓋掉：重送到控制台回報為止
                     self._claim[2] = now
                     reply = [self._claim[0], 2]
-        if reply:
-            self.dev.push("CarReply-I", reply)
         if fire:
-            self.on_event(fire)
+            self._todo = [fire, 3, now]
+        if reply:
+            try:
+                self.dev.push("CarReply-I", reply)
+            except Exception as e:          # 回覆送不出去，不能讓推播跟著漏掉
+                print("[DormLink] 回覆沒送出去：", repr(e), flush=True)
+        if self._todo and now >= self._todo[2]:
+            todo, self._todo = self._todo, None
+            try:
+                self.on_event(todo[0])
+            except Exception as e:          # 推播失敗（網路斷一下）：隔 2 秒再試，最多 3 次
+                print("[DormLink] 推播失敗：", repr(e), flush=True)
+                if todo[1] > 1:
+                    self._todo = [todo[0], todo[1] - 1, now + 2]
         with self.lock:
             power = self._power if now - self._power_sent_t >= self.power_resend_s else None
         if power:                           # 定時重送：警報站晚開、GUI 重新綁定之後燈也會對
@@ -172,10 +187,18 @@ class DormLink:
         """每次拿到新的餘額就呼叫（只用同一間房）。rows = 過去 7 天的 [(時間, 餘額), ...]。
         不會卡住也不會出錯：數字先記著，由背景執行緒送。等級變嚴重時回傳要推播的文字，其他時候回傳 None。"""
         try:
-            balance, daily = float(balance), daily_use(rows)
-        except (TypeError, ValueError) as e:
-            print("[DormLink] 餘額或紀錄看不懂，這筆不算：", repr(e), flush=True)
+            balance = float(balance)
+            if not math.isfinite(balance):
+                raise ValueError("不是數字")
+        except Exception as e:
+            print("[DormLink] 餘額看不懂，這筆不算：", repr(e), flush=True)
             return None
+        try:
+            daily = daily_use(rows or ())
+            daily = daily if math.isfinite(daily) else 0.0
+        except Exception as e:
+            print("[DormLink] 過去的紀錄看不懂，先用固定的 100 元門檻：", repr(e), flush=True)
+            daily = 0.0
         level = power_level(balance, daily)
         with self.lock:
             self._power, self._power_sent_t = [balance, daily], float("-inf")
@@ -183,7 +206,7 @@ class DormLink:
         return power_text(balance, daily) if worse else None
 
     def claim(self, eid=None):
-        """LINE 上有人說「我來處理」。回傳 (有沒有送出, 要回給使用者的文字)。"""
+        """LINE 上有人說要處理。回傳 (有沒有送出, 要回給使用者的文字)。"""
         with self.lock:
             ev = self.event
             if ev is None or ev["status"] != 1:
@@ -197,7 +220,7 @@ class DormLink:
             self.dev.push("CarReply-I", [eid, 2])
         except Exception as e:                  # 這次沒送出去：step 會重送
             print("[DormLink] 認領沒送出去，會重送：", repr(e), flush=True)
-        return True, f"收到，小車警報 {eid} 由你處理"
+        return True, f"收到，小車警報 {eid} 交給你。燈熄了會再傳一則"
 
 
 def main():
@@ -214,7 +237,7 @@ def main():
     link = DormLink(a.server, show, HERE / ".mac_dormlink")
     link.start()
     daily = 20.0
-    print("DormBot 替身啟動。打「我來處理」= LINE 認領；打「餘額 130」= 電表送來餘額；打「每天 20」= 改成假裝過去 7 天每天用 20 元。Ctrl+C 結束。", flush=True)
+    print("DormBot 替身啟動。打「處理」= LINE 認領；打「餘額 130」= 電表送來餘額；打「每天 20」= 改成假裝過去 7 天每天用 20 元。Ctrl+C 結束。", flush=True)
     try:
         while True:
             text = input().strip()
@@ -230,7 +253,7 @@ def main():
                 tip = link.power(b, [(now - 86400 * d, b + daily * d) for d in range(DAYS, -1, -1)])
                 print(f"送出餘額 {b:g} 元" + (f"\n[LINE 推播（替身，沒有真的送）]\n{tip}" if tip else "（不用提醒）"), flush=True)
             elif text:
-                print("看不懂。可以打：我來處理、我來處理 531042、餘額 130、每天 20", flush=True)
+                print("看不懂。可以打：處理、處理 531042、餘額 130、每天 20", flush=True)
     except (KeyboardInterrupt, EOFError):
         link.stop()
 

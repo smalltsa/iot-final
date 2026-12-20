@@ -390,12 +390,15 @@ def test_daily_use():
     assert daily_use(use_rows(140, 20)) == 20
     assert daily_use(use_rows(100, 20, days=30)) == 20
     day = 86400
-    assert daily_use([(0, 100), (day, 80), (2 * day, 560), (3 * day, 540)]) == round(40 / 3, 2)      # 第二天儲值 500
+    assert daily_use([(0, 100), (day, 80), (2 * day, 560), (3 * day, 540)]) == 20      # 第二天儲值 500：那一段不算
+    assert daily_use([(0, 100), (day, 500), (2 * day, 900)]) == 0                      # 每一段都有儲值：看不出來
     old_heavy = [(d * day, 5000 - 100 * d) for d in range(10)] + [((10 + d) * day, 4000 - 10 * d) for d in range(8)]
     assert daily_use(old_heavy) == 10                                      # 以前用得兇，最近 7 天省：看最近的
     assert daily_use([]) == 0 and daily_use([(0, 100)]) == 0 and daily_use([(0, 100), (day / 2, 80)]) == 0
     assert daily_use([("2026-12-18 20:00:00", 100), ("2026/12/20 20:00:00", 60), ("2026-12-19 20:00:00", None)]) == 20
     assert daily_use([(datetime.datetime(2026, 12, 20), 60), (datetime.datetime(2026, 12, 18), 100)]) == 20     # 順序反過來也可以
+    assert daily_use([(datetime.date(2026, 12, 18), 100), (datetime.date(2026, 12, 20), 60)]) == 20
+    assert daily_use([(t * 1000, b) for t, b in use_rows(140, 20)]) == 20                                      # 毫秒
     assert "135 元" in power_text(135, 20) and "6 天" in power_text(135, 20) and "請快加值" in power_text(60, 20)
     assert "天" not in power_text(90, 0)
 
@@ -410,7 +413,12 @@ def test_dormlink_power():
     assert "記得加值" in link.power(135, use_rows(135, 20)) and link.power(130, use_rows(130, 20)) is None       # 同一級只提醒一次
     assert "請快加值" in link.power(60, use_rows(60, 20))
     assert link.power(560, use_rows(560, 20)) is None and "記得加值" in link.power(120, use_rows(120, 20))       # 儲值後又偏低：再提醒
-    assert link.power("abc") is None and link.power(None) is None and link.power(50, [("亂打", 1)]) is None
+    assert link.power("abc") is None and link.power(None) is None and link.power(float("nan")) is None       # 餘額看不懂：這筆不算
+    for bad in (None, [("亂打", 1)], [(1, 2, 3)], [(datetime.datetime.min, 1)], [(0, float("nan")), (99999, 1)]):      # 紀錄看不懂：照樣送餘額
+        link._power = None
+        link.power(120, bad)
+        assert link._power == [120.0, 0.0], bad
+    link.power(120, use_rows(120, 20))
     link.step(100.0); link.step(101.0)
     assert sent() == [[120.0, 20.0]]                                        # 只送最新的一筆，不會每一輪都送
     link.step(131.0)
@@ -431,6 +439,57 @@ def test_dormlink_power():
     assert len(sent()) == 2
     link.step(145.5)
     assert sent()[-1] == [60.0, 20.0]
+
+
+def test_dormlink_no_lost_event():
+    """12/20 Codex 審查：回覆送不出去、推播失敗、Bot 重開，都不能漏掉撞車通知。"""
+    got, fail = [], [0]
+
+    def on_event(ev):
+        if fail[0]:
+            fail[0] -= 1
+            raise RuntimeError("LINE 連不上")
+        got.append((ev["eid"], ev["status"]))
+
+    def new(*events):
+        got.clear()
+        link = DormLink("http://127.0.0.1:1", on_event)
+        link.dev = FakeDev({"CarEvent-O": [list(e) for e in events]})
+        return link
+    link = new([531042, 4, 8, 1])
+    link.dev.push = lambda df, data: (_ for _ in ()).throw(RuntimeError("連不上"))
+    link.step(100.0)
+    assert got == [(531042, 1)]                                             # 回覆送不出去，通知照樣推播
+    assert link.claim()[0]                                                  # 而且可以認領
+    link = new([531042, 4, 8, 1])
+    fail[0] = 2
+    link.step(100.0); link.step(100.2); link.step(102.1)
+    assert got == []
+    link.step(104.2); link.step(106.5)
+    assert got == [(531042, 1)]                                             # 失敗兩次，第三次成功，之後不重複
+    link = new([531042, 4, 8, 1], [531042, 4, 8, 3], [600000, 4, 8, 1])
+    link.step(1.0); link.step(2.0); link.step(3.0)
+    assert got == [(531042, 1), (531042, 3), (600000, 1)]
+    link = new([531042, 4, 8, 2])                                           # Bot 剛開，伺服器上是上次處理完的：不說
+    link.step(1.0)
+    assert got == [] and not link.claim()[0]
+
+
+def test_station_red_first():
+    """讀電費卡住或失敗時，紅燈已經亮了。"""
+    lights = []
+    st = AlarmStation("http://127.0.0.1:1", lights.append, on_power=lambda level: None)
+    st.dev = FakeDev({"Light-O": [[1]]})
+    pull = st.dev.pull
+
+    def slow(df):
+        if df == "PowerLow-O":
+            assert lights == [1], "紅燈要先亮"
+            raise RuntimeError("逾時")
+        return pull(df)
+    st.dev.pull = slow
+    st.step()
+    assert lights == [1]
 
 
 def test_station_power_light():
@@ -457,10 +516,14 @@ def test_station_power_light():
 
 def test_dormlink_text():
     assert dormlink.LEVEL_NAME == wiring.LEVEL_NAME and dormlink.FLAG_NAME == wiring.FLAG_NAME     # 兩邊各有一份，要一樣
-    assert parse_claim("我來處理") == 0 and parse_claim(" 我來處理 531042 ") == 531042 and parse_claim("我來處理#531042") == 531042
-    assert parse_claim("查詢") is None and parse_claim("我來處理一下") is None and parse_claim("") is None
+    for s in ("處理", "我來處理", " 我處理 ", "我來處理一下", "沒問題，我處理", "沒問題我處理", "沒事我處理", "處理了", "我来处理", "處理，10 分鐘後到"):
+        assert parse_claim(s) == 0, s
+    for s in ("處理 531042", "我來處理 531042", "處理#531042", "處理531042", "處理：531042", "處理 # 531042"):
+        assert parse_claim(s) == 531042, s
+    for s in ("查詢", "", None, "沒空處理", "不要處理", "無法處理", "誰要處理", "沒有人處理", "有人處理了嗎", "要處理嗎？", "處理?", "怎麼處理", "如何處理", "處理不了", "我處理不了", "處理費多少", "我沒有時間處理", "處理了沒", "誰能幫忙處理", "我無法馬上處理", "不是我處理"):
+        assert parse_claim(s) is None, s
     ev = dict(eid=531042, level=4, flags=8 + 16, status=1)
-    assert "等級 4 確定碰撞" in event_text(ev) and "觸板壓下" in event_text(ev) and "我來處理 531042" in event_text(ev)
+    assert "等級 4 確定碰撞" in event_text(ev) and "觸板壓下" in event_text(ev) and "回覆「處理」" in event_text(ev)
     assert photo_url(ev, "https://x.example/") == "https://x.example/photos/e/531042.jpg" and photo_url(ev, None) is None
     assert photo_url(dict(ev, flags=8), "https://x.example") is None
     assert "現場" in event_text(dict(ev, status=2)) and "LINE" in event_text(dict(ev, status=3))
@@ -559,7 +622,7 @@ def test_dorm_end_to_end():
         assert not link.claim(eid + 1)[0]                     # LINE 上打錯編號：不算
         time.sleep(0.5)
         assert not desk.view()["alarm"]["acked"]
-        assert link.claim()[0]                                # LINE 上「我來處理」：紅燈熄，電費燈照樣閃
+        assert link.claim()[0]                                # LINE 上「處理」：紅燈熄，電費燈照樣閃
         assert wait(lambda: desk.view()["alarm"] and desk.view()["alarm"]["acked"] and desk.view()["alarm"]["ack_by"] == "LINE")
         assert wait(lambda: lights == [1, 0])
         assert wait(lambda: len(got) == 2) and got[1]["eid"] == eid and got[1]["status"] == 3

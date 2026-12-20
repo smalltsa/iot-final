@@ -5,5 +5,6 @@ pkill -TERM -f "[a]larm_station.py"; sleep 2; pkill -KILL -f "[a]larm_station.py
 cd ~/iot_alarm
 setsid nohup python3 -W ignore -u alarm_station.py --server https://class.iottalk.tw > alarm.log 2>&1 < /dev/null &
 sleep 8
-pgrep -af "[a]larm_station.py" | cut -c1-100 || echo "ALARM STATION NOT RUNNING"
 cut -c1-170 alarm.log
+pgrep -f "[a]larm_station.py" > /dev/null || { echo "ALARM STATION NOT RUNNING"; exit 1; }
+echo "alarm station running"
