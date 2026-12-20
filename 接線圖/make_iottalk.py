@@ -83,7 +83,7 @@ def merged():
              ("LineBot", "DormBot", BLUE, [("Msg-O", "結果 JSON", BLUE)]),
              ("DormMeter", "電表", BLUE, [("Query-O", "指令 JSON", BLUE)])]
     rows = [("Evidence-I", "Verdict-O", "Risk", BLACK, .5), ("Button-I", "Ack-O", "Ack", BLACK, .5), ("CarReply-I", "CarReply-O", "② CarReply：LINE 認領 → 燈熄", RED, .5),
-            ("Alarm-I", "Light-O", "Alarm", BLACK, .22), ("CarEvent-I", "CarEvent-O", "① CarEvent：撞車 → LINE 通知", RED, .36), ("PowerUse-I", "PowerLow-O", "③ PowerLow：電費剩不到 7 天 → 燈閃", RED, .42),
+            ("Alarm-I", "Light-O", "Alarm", BLACK, .22), ("CarEvent-I", "CarEvent-O", "① CarEvent：撞車 → LINE 通知", RED, .36), ("PowerUse-I", "PowerLow-O", "③ PowerLow：剩不到 7 天 → 電費燈閃", RED, .42),
             ("Balance-I", "Msg-O", "你們的 Join 3", BLUE, .42), ("Msg-I", "Query-O", "你們的 Join 2", BLUE, .5)]
     return page("兩組合併後的接線（同一個 Project）", "第 7 組只多一個裝置 DormLink（紅色），原本的兩個裝置、兩條線照舊。", left, right, rows,
                 [(BLACK, "第 1 組原本的"), (BLUE, "第 7 組原本的"), (RED, "這次新增的三條線")])

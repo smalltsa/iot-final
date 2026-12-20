@@ -504,16 +504,16 @@ def test_desk_car_event():
 
 
 def test_dorm_end_to_end():
-    """整條路加上 DormBot：撞到 → DormBot 收到事件 → LINE 認領 → 燈熄；電費偏低 → 燈慢閃 → 按鈕 = 知道了。"""
+    """整條路加上 DormBot：撞到 → DormBot 收到事件 → LINE 認領 → 紅燈熄；電費偏低 → 電費燈閃 → 按鈕 = 知道了。兩顆燈互不影響。"""
     port, desk_port = 19998, 18001
     mock_iottalk.serve(port)
     server = f"http://{HOST}:{port}"
-    lights, got = [], []
+    lights, power, got = [], [], []          # 小車的紅燈、電費燈、Bot 收到的事件
     desk = ControlDesk(server, Line(dry=True), photos_dir=tempfile.mkdtemp(), clear_s=0.5, photo_wait_s=1.0, settle_s=0.3,
                        min_ack_s=0.1)
     desk.start(tries=3)
     serve(desk, desk_port)
-    station = AlarmStation(server, lights.append)
+    station = AlarmStation(server, lights.append, on_power=power.append)
     station.start(tries=3)
     link = DormLink(server, got.append)
     link.start(tries=3)
@@ -532,23 +532,22 @@ def test_dorm_end_to_end():
         assert link.claim() == (False, "目前沒有等待處理的小車警報")
 
         assert balance(812.5) is None; time.sleep(0.8)        # 餘額正常：燈不動
-        assert lights == []
-        assert "6 天" in balance(135)                         # 剩不到 7 天份：慢閃，Bot 提醒加值
-        assert wait(lambda: lights == [2])
-        assert station.press() == "low" and lights == [2, 0]  # 按鈕 = 知道了：不閃，也不會被當成小車認領
+        assert power == []
+        assert "6 天" in balance(135)                         # 剩不到 7 天份：閃，Bot 提醒加值
+        assert wait(lambda: power == [1])
+        assert station.press() == "low" and power == [1, 0]   # 按鈕 = 知道了：不閃，也不會被當成小車認領
         assert balance(130) is None; time.sleep(0.8)          # 還是偏低：已經知道了，不再閃
-        assert lights == [2, 0] and desk.view()["alarm"] is None
-        balance(60)                                           # 剩不到一半：變嚴重了，快閃
-        assert wait(lambda: lights == [2, 0, 3])
+        assert power == [1, 0] and desk.view()["alarm"] is None
+        balance(60)                                           # 剩不到一半：變嚴重了，恆亮
+        assert wait(lambda: power == [1, 0, 2])
         balance(500)                                          # 儲值：熄
-        assert wait(lambda: lights == [2, 0, 3, 0])
-        lights.clear(); lights += [2, 0]
+        assert wait(lambda: power == [1, 0, 2, 0])
         balance(120)                                          # 又偏低：重新提醒
-        assert wait(lambda: lights == [2, 0, 2])
+        assert wait(lambda: power == [1, 0, 2, 0, 1]) and lights == []
 
-        scene("crash", 2.0)                                   # 撞到：燈改成恆亮，DormBot 收到 4 級、有照片
+        scene("crash", 2.0)                                   # 撞到：紅燈亮，DormBot 收到 4 級、有照片
         assert wait(lambda: desk.view()["alarm"] is not None and desk.view()["alarm"]["level"] == 4)
-        assert wait(lambda: lights == [2, 0, 2, 1])
+        assert wait(lambda: lights == [1])
         assert wait(lambda: len(got) == 1)
         eid = desk.view()["alarm"]["eid"]
         assert got[0]["eid"] == eid and got[0]["level"] == 4 and got[0]["status"] == 1 and got[0]["flags"] & 8 and got[0]["flags"] & 16
@@ -560,9 +559,9 @@ def test_dorm_end_to_end():
         assert not link.claim(eid + 1)[0]                     # LINE 上打錯編號：不算
         time.sleep(0.5)
         assert not desk.view()["alarm"]["acked"]
-        assert link.claim()[0]                                # LINE 上「我來處理」：燈不再恆亮（電費還是偏低，所以回到慢閃）
+        assert link.claim()[0]                                # LINE 上「我來處理」：紅燈熄，電費燈照樣閃
         assert wait(lambda: desk.view()["alarm"] and desk.view()["alarm"]["acked"] and desk.view()["alarm"]["ack_by"] == "LINE")
-        assert wait(lambda: lights == [2, 0, 2, 1, 2])
+        assert wait(lambda: lights == [1, 0])
         assert wait(lambda: len(got) == 2) and got[1]["eid"] == eid and got[1]["status"] == 3
         assert link.claim() == (False, "目前沒有等待處理的小車警報")
 
@@ -571,13 +570,13 @@ def test_dorm_end_to_end():
         scene("normal", 0.5)
         scene("crash", 2.0)                                   # 再撞一次：這次按實體按鈕，DormBot 會知道現場有人處理了
         assert wait(lambda: len(got) == 3) and got[2]["status"] == 1 and got[2]["eid"] != eid
-        assert wait(lambda: lights == [2, 0, 2, 1, 2, 1])
-        assert station.press() == "ack"
+        assert wait(lambda: lights == [1, 0, 1])
+        assert station.press() == "ack"                       # 兩顆都亮時，按鈕先算小車的
         assert wait(lambda: len(got) == 4) and got[3]["status"] == 2 and got[3]["eid"] == got[2]["eid"]
         assert wait(lambda: desk.view()["alarm"]["ack_by"] == "現場按鈕")
-        assert wait(lambda: lights == [2, 0, 2, 1, 2, 1, 2])  # 先等燈回到慢閃（12/19：沒等的話儲值訊息有時先到，燈直接熄，這個測試就時過時不過）
-        balance(600)                                          # 儲值了：燈全熄
-        assert wait(lambda: lights == [2, 0, 2, 1, 2, 1, 2, 0])
+        assert wait(lambda: lights == [1, 0, 1, 0]) and power == [1, 0, 2, 0, 1]      # 這段時間電費燈都沒有變
+        balance(600)                                          # 儲值了：電費燈熄
+        assert wait(lambda: power == [1, 0, 2, 0, 1, 0]) and lights == [1, 0, 1, 0]
     finally:
         car.stop(); link.stop(); station.stop(); desk.stop()
 

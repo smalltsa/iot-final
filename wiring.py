@@ -23,7 +23,7 @@
   AlarmStation.Button-I  ---------->  ControlDesk.Ack-O      （別組的按鈕也接這條）
   ControlDesk.CarEvent-I  --------->  DormLink.CarEvent-O    小車警報 → DormBot 傳 LINE
   DormLink.CarReply-I  ------------>  ControlDesk.CarReply-O  LINE 上認領 → 燈熄
-  DormLink.PowerUse-I  --Join_PowerLow-->  AlarmStation.PowerLow-O   餘額剩不到 7 天份 → 警報站的燈閃
+  DormLink.PowerUse-I  --Join_PowerLow-->  AlarmStation.PowerLow-O   餘額剩不到 7 天份 → 警報站的電費燈閃
   （DormBot 原本的兩條 Msg-I → Query-O、Balance-I → Msg-O 照舊，不在這個檔案裡）
 
 Evidence-I 的七個數字來自同一個時間窗（小車上的 evidence.py 算好），避免不同 IDF 的新舊資料混在一起。
@@ -122,7 +122,7 @@ def run(*args):
 
 
 # ↓ 電費等級（DormLink.PowerUse-I [餘額, 平均一天用多少] → AlarmStation.PowerLow-O 0/1/2）。
-# 例：一天用 20 元 → 7 天份 = 140 元。剩 140 以下 = 1（閃），低於一半 70 = 2（更急）。
+# 例：一天用 20 元 → 7 天份 = 140 元。剩 140 以下 = 1（閃），低於一半 70 = 2（恆亮）。
 # 紀錄還不到一天、算不出每天用多少時（第二個數字是 0），先用固定的 100 元當 7 天份。
 # 「一天用多少」在 dormlink.py 的 daily_use 算（要過去的紀錄），GUI 的函式不能存狀態，只負責比大小。
 # GUI：IDF 函式 disabled，PowerLow-O 的 y1 選這個函式。要在 Demo 時讓燈閃，把 DAYS 改大就好。
@@ -166,5 +166,5 @@ LINKS = [
     dict(name="Ack（按鈕 → 認領）", ins=[("AlarmStation", "Button-I")], outs=[("ControlDesk", "Ack-O")], fn=None),
     dict(name="CarEvent（小車警報 → DormBot）", ins=[("ControlDesk", "CarEvent-I")], outs=[("DormLink", "CarEvent-O")], fn=None),
     dict(name="CarReply（DormBot 收到／LINE 認領）", ins=[("DormLink", "CarReply-I")], outs=[("ControlDesk", "CarReply-O")], fn=None),
-    dict(name="Join_PowerLow（電費剩不到 7 天 → 燈閃）", ins=[("DormLink", "PowerUse-I")], outs=[("AlarmStation", "PowerLow-O")], fn=join_power),
+    dict(name="Join_PowerLow（電費剩不到 7 天 → 電費燈閃）", ins=[("DormLink", "PowerUse-I")], outs=[("AlarmStation", "PowerLow-O")], fn=join_power),
 ]

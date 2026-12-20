@@ -2,8 +2,8 @@
 
   Light-O     收到 1 → 燈恆亮（小車警報）；0 → 熄
   PowerLow-O  宿舍電費：0 夠用、1 剩不到 7 天份、2 剩不到一半（3.5 天份）
-              只有一顆燈：1 慢閃、2 快閃；恆亮留給小車警報，而且小車優先
-              多接一顆電費 LED（--power-pin 23）：1 閃、2 恆亮，小車那顆燈完全不受影響
+              電費有自己的 LED（腳位 15 = GPIO22，接線圖 5）：1 閃、2 恆亮，和小車的紅燈互不影響
+              沒接那顆 LED 就用 --power-pin 0，兩件事共用紅燈：1 慢閃、2 快閃，小車恆亮優先
   Button-I    小車警報時按下 → 送 1（= 我來處理）
               只有電費提醒時按下 = 「知道了」：不送出去，燈先熄；變得更嚴重，或儲值後又偏低，才會再提醒
 
@@ -108,13 +108,15 @@ def main():
     ap.add_argument("--mock", action="store_true", help="沒有 GPIO：用螢幕和 Enter 鍵")
     ap.add_argument("--led-pin", type=int, default=17)
     ap.add_argument("--button-pin", type=int, default=27)
-    ap.add_argument("--power-pin", type=int, default=None, help="電費專用 LED 的 GPIO（例如 23 = 腳位 16，接 220Ω 電阻和 LED 到 GND 腳位 14）；不給 = 和小車共用一顆燈")
+    ap.add_argument("--power-pin", type=int, default=22, help="電費 LED 的 GPIO（22 = 腳位 15）；0 = 沒接，和小車共用紅燈")
     a = ap.parse_args()
 
     if a.mock:
         words = ["熄", "亮  ← 小車警報！按 Enter 認領", "慢閃  ← 電費剩不到 7 天，按 Enter = 知道了",
                  "快閃  ← 電費剩不到 3.5 天，按 Enter = 知道了"]
-        st = AlarmStation(a.server, lambda mode: print("燈：" + words[mode], flush=True), HERE / ".mac_alarmstation")
+        power_words = ["熄", "閃  ← 剩不到 7 天，按 Enter = 知道了", "恆亮  ← 剩不到 3.5 天，按 Enter = 知道了"]
+        st = AlarmStation(a.server, lambda mode: print("紅燈：" + words[mode], flush=True), HERE / ".mac_alarmstation",
+                          on_power=(lambda level: print("電費燈：" + power_words[level], flush=True)) if a.power_pin else None)
         st.start()
         print("警報站（模擬）啟動。按 Enter = 按下大按鈕，Ctrl+C 結束。", flush=True)
         try:
@@ -129,7 +131,7 @@ def main():
     led, button = LED(a.led_pin), Button(a.button_pin, pull_up=True, bounce_time=0.1)
 
     def show(mode):
-        print("燈：" + ["熄", "亮（小車警報）", "慢閃（電費偏低）", "快閃（電費快用完）"][mode], flush=True)
+        print("紅燈：" + ["熄", "亮（小車警報）", "慢閃（電費偏低）", "快閃（電費快用完）"][mode], flush=True)
         if mode == 1:
             led.on()
         elif mode == 2:
@@ -139,7 +141,7 @@ def main():
         else:
             led.off()
 
-    power_led = LED(a.power_pin) if a.power_pin is not None else None
+    power_led = LED(a.power_pin) if a.power_pin else None
 
     def show_power(level):
         print("電費燈：" + ["熄", "閃（剩不到 7 天）", "恆亮（剩不到 3.5 天）"][level], flush=True)
@@ -165,7 +167,7 @@ def main():
     remote = threading.Event()
     if hasattr(signal, "SIGUSR1"):          # 測試用的遠端按鈕（人不在現場時）：在樹莓派上 pkill -USR1 -f alarm_station.py
         signal.signal(signal.SIGUSR1, lambda *_: remote.set())      # 訊號處理函式裡只立旗子，上網的事留給下面的迴圈
-    print(f"警報站啟動：LED GPIO{a.led_pin}、按鈕 GPIO{a.button_pin}，IoTtalk 裝置名稱 {st.dev.profile.get('d_name')}。Ctrl+C 結束。", flush=True)
+    print(f"警報站啟動：紅燈 GPIO{a.led_pin}、電費燈 {'GPIO%d' % a.power_pin if a.power_pin else '沒接，共用紅燈'}、按鈕 GPIO{a.button_pin}，IoTtalk 裝置名稱 {st.dev.profile.get('d_name')}。Ctrl+C 結束。", flush=True)
     try:
         while True:
             if remote.wait(0.5):
