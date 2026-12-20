@@ -9,5 +9,5 @@ start "3 alarm station (Enter = ack)" cmd /k %PY% -u alarm_station.py --mock
 timeout /t 3 >nul
 start "" http://127.0.0.1:8000/
 start "" http://127.0.0.1:9999/tree
-start "5 DormBot stand-in" cmd /k %PY% -u dormlink.py --fake-meter
+start "5 DormBot stand-in" cmd /k %PY% -u dormlink.py
 start "4 sim car" cmd /k %PY% -u sim_car.py

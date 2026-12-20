@@ -1,9 +1,11 @@
 """警報站（第二台樹莓派）：IoTtalk 裝置 AlarmStation，一顆紅燈、一顆大按鈕。
 
   Light-O     收到 1 → 燈恆亮（小車警報）；0 → 熄
-  PowerLow-O  收到 1 → 燈慢閃（宿舍電費偏低）；0 → 不閃。小車警報優先。
+  PowerLow-O  宿舍電費：0 夠用、1 剩不到 7 天份、2 剩不到一半（3.5 天份）
+              只有一顆燈：1 慢閃、2 快閃；恆亮留給小車警報，而且小車優先
+              多接一顆電費 LED（--power-pin 23）：1 閃、2 恆亮，小車那顆燈完全不受影響
   Button-I    小車警報時按下 → 送 1（= 我來處理）
-              只有電費提醒時按下 = 「知道了」：不送出去，燈先不閃，等餘額恢復後再次偏低才會再閃
+              只有電費提醒時按下 = 「知道了」：不送出去，燈先熄；變得更嚴重，或儲值後又偏低，才會再提醒
 
 用法：
   python alarm_station.py --server http://127.0.0.1:9999 --mock        電腦測試：按 Enter = 按按鈕
@@ -21,13 +23,14 @@ HERE = Path(__file__).resolve().parent
 
 
 class AlarmStation:
-    def __init__(self, server, on_light=None, mac_file=None):
+    def __init__(self, server, on_light=None, mac_file=None, on_power=None):
         self.dev = IoTDevice(server, "AlarmStation", ["Light-O", "Button-I", "PowerLow-O"], mac_file=mac_file)
-        self.on_light = on_light or (lambda mode: None)     # mode：0 熄、1 恆亮（小車警報）、2 慢閃（電費偏低）
+        self.on_light = on_light or (lambda mode: None)     # mode：0 熄、1 恆亮（小車警報）、2 慢閃（電費偏低）、3 快閃（電費快用完）
+        self.on_power = on_power                            # 有第二顆燈才給：on_power(0 熄、1 閃、2 恆亮)；給了之後 on_light 只管小車
         self.light = 0          # Light-O 的值
-        self.low = 0            # PowerLow-O 的值
-        self.muted = False      # 電費提醒已經按過「知道了」
-        self.mode = 0
+        self.low = 0            # PowerLow-O 的值（0、1、2）
+        self.known = 0          # 已經按過「知道了」的電費等級
+        self.mode = self.power_mode = 0
         self.lock = threading.Lock()
         self._warned = 0.0
         self._stop = threading.Event()
@@ -50,7 +53,13 @@ class AlarmStation:
                 time.sleep(1)
 
     def _update(self):
-        mode = 1 if self.light else 2 if self.low and not self.muted else 0
+        power = self.low if self.low > self.known else 0
+        if self.on_power:
+            if power != self.power_mode:
+                self.power_mode = power
+                self.on_power(power)
+            power = 0
+        mode = 1 if self.light else power + 1 if power else 0
         if mode != self.mode:
             self.mode = mode
             self.on_light(mode)
@@ -68,9 +77,8 @@ class AlarmStation:
             if v:
                 self.light = int(bool(int(v[0])))
             if low:
-                self.low = int(bool(int(low[0])))
-                if not self.low:
-                    self.muted = False      # 餘額恢復了：下次再偏低要重新提醒
+                self.low = max(0, min(2, int(low[0])))
+                self.known = min(self.known, self.low)      # 餘額恢復了：下次再偏低要重新提醒
             self._update()
 
     def press(self):
@@ -78,8 +86,8 @@ class AlarmStation:
         "idle" = 燈沒亮（沒有小車警報），不送；"fail" = 沒送出去，要再按一次。"""
         with self.lock:
             if not self.light:
-                if self.low and not self.muted:
-                    self.muted = True
+                if self.low > self.known:
+                    self.known = self.low
                     self._update()
                     return "low"
                 # 沒有警報時按的不送出去：不然這一下留在伺服器上，控制台晚一點才讀到的話，會被當成在認領「下一筆」警報
@@ -100,10 +108,12 @@ def main():
     ap.add_argument("--mock", action="store_true", help="沒有 GPIO：用螢幕和 Enter 鍵")
     ap.add_argument("--led-pin", type=int, default=17)
     ap.add_argument("--button-pin", type=int, default=27)
+    ap.add_argument("--power-pin", type=int, default=None, help="電費專用 LED 的 GPIO（例如 23 = 腳位 16，接 220Ω 電阻和 LED 到 GND 腳位 14）；不給 = 和小車共用一顆燈")
     a = ap.parse_args()
 
     if a.mock:
-        words = ["熄", "亮  ← 小車警報！按 Enter 認領", "慢閃  ← 電費偏低，按 Enter = 知道了"]
+        words = ["熄", "亮  ← 小車警報！按 Enter 認領", "慢閃  ← 電費剩不到 7 天，按 Enter = 知道了",
+                 "快閃  ← 電費剩不到 3.5 天，按 Enter = 知道了"]
         st = AlarmStation(a.server, lambda mode: print("燈：" + words[mode], flush=True), HERE / ".mac_alarmstation")
         st.start()
         print("警報站（模擬）啟動。按 Enter = 按下大按鈕，Ctrl+C 結束。", flush=True)
@@ -119,15 +129,28 @@ def main():
     led, button = LED(a.led_pin), Button(a.button_pin, pull_up=True, bounce_time=0.1)
 
     def show(mode):
-        print("燈：" + ["熄", "亮（小車警報）", "慢閃（電費偏低）"][mode], flush=True)
+        print("燈：" + ["熄", "亮（小車警報）", "慢閃（電費偏低）", "快閃（電費快用完）"][mode], flush=True)
         if mode == 1:
             led.on()
         elif mode == 2:
             led.blink(on_time=0.25, off_time=1.25)
+        elif mode == 3:
+            led.blink(on_time=0.15, off_time=0.15)
         else:
             led.off()
 
-    st = AlarmStation(a.server, show, HERE / ".mac_alarmstation")
+    power_led = LED(a.power_pin) if a.power_pin is not None else None
+
+    def show_power(level):
+        print("電費燈：" + ["熄", "閃（剩不到 7 天）", "恆亮（剩不到 3.5 天）"][level], flush=True)
+        if level == 1:
+            power_led.blink(on_time=0.5, off_time=0.5)
+        elif level == 2:
+            power_led.on()
+        else:
+            power_led.off()
+
+    st = AlarmStation(a.server, show, HERE / ".mac_alarmstation", on_power=show_power if power_led else None)
     st.start()
 
     def pressed(who="按鈕按下"):
@@ -150,6 +173,8 @@ def main():
                 pressed("遠端按鈕（測試）")
     except KeyboardInterrupt:
         led.off()
+        if power_led:
+            power_led.off()
         st.stop()
 
 

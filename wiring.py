@@ -10,10 +10,11 @@
   AlarmStation  警報站（第二台樹莓派，也是別組裝置的替身）
                                ODF  Light-O     int       0 關、1 亮
                                IDF  Button-I    int       1 = 按下
-                               ODF  PowerLow-O  int       1 = 電費偏低（燈慢閃）、0 = 正常
+                               ODF  PowerLow-O  int       電費：0 夠用、1 剩不到 7 天份、2 剩不到一半
   DormLink      DormBot 多註冊的裝置（dormlink.py，跑在 DormBot 那台）
                                ODF  CarEvent-O  int x 4
                                IDF  CarReply-I  int x 2
+                               IDF  PowerUse-I  float x 2 [餘額, 過去 7 天平均一天用多少]
   DormLineBot / DormMeter  原本 DormBot 的兩個裝置（Msg-I、Msg-O、Query-O、Balance-I，都是 JSON 字串），不改
 
 連線
@@ -22,7 +23,7 @@
   AlarmStation.Button-I  ---------->  ControlDesk.Ack-O      （別組的按鈕也接這條）
   ControlDesk.CarEvent-I  --------->  DormLink.CarEvent-O    小車警報 → DormBot 傳 LINE
   DormLink.CarReply-I  ------------>  ControlDesk.CarReply-O  LINE 上認領 → 燈熄
-  DormMeter.Balance-I  --Join_PowerLow-->  AlarmStation.PowerLow-O   餘額低於 100 元 → 警報站的燈慢閃
+  DormLink.PowerUse-I  --Join_PowerLow-->  AlarmStation.PowerLow-O   餘額剩不到 7 天份 → 警報站的燈閃
   （DormBot 原本的兩條 Msg-I → Query-O、Balance-I → Msg-O 照舊，不在這個檔案裡）
 
 Evidence-I 的七個數字來自同一個時間窗（小車上的 evidence.py 算好），避免不同 IDF 的新舊資料混在一起。
@@ -120,46 +121,36 @@ def run(*args):
 '''
 
 
-LOW_BALANCE = 100       # 元；和 DormBot 的低餘額門檻相同
-
-
-def join_power_low(data):
-    """DormMeter 的 Balance-I（JSON 字串，裡面有 "balance": 812.5）→ 1 偏低、0 正常；看不懂或查詢失敗 → None（不改燈）。"""
-    s = data
-    while isinstance(s, (list, tuple)) and len(s) == 1:
-        s = s[0]
-    try:
-        s = str(s)
-        if '"ok":false' in s.replace(" ", ""):
-            return None
-        j = s.index(":", s.index('"balance"')) + 1
-        k = j
-        while k < len(s) and s[k] in " -.0123456789":
-            k += 1
-        return 1 if float(s[j:k]) < 100 else 0
-    except Exception:
-        return None
-
-
-# ↓ 貼到 IoTtalk GUI 的版本（DormMeter.Balance-I → AlarmStation.PowerLow-O 那條線）。
-# 不用 import json（不確定 GUI 能不能 import），直接從字串裡找 "balance" 後面的數字。
-GUI_JOIN_POWER_LOW = '''
+# ↓ 電費等級（DormLink.PowerUse-I [餘額, 平均一天用多少] → AlarmStation.PowerLow-O 0/1/2）。
+# 例：一天用 20 元 → 7 天份 = 140 元。剩 140 以下 = 1（閃），低於一半 70 = 2（更急）。
+# 紀錄還不到一天、算不出每天用多少時（第二個數字是 0），先用固定的 100 元當 7 天份。
+# 「一天用多少」在 dormlink.py 的 daily_use 算（要過去的紀錄），GUI 的函式不能存狀態，只負責比大小。
+# GUI：IDF 函式 disabled，PowerLow-O 的 y1 選這個函式。要在 Demo 時讓燈閃，把 DAYS 改大就好。
+GUI_ODF_POWER = '''
 def run(*args):
-    s = args
-    while isinstance(s, (list, tuple)) and len(s) == 1:
-        s = s[0]
+    DAYS = 7
+    v = args
+    while len(v) == 1 and isinstance(v[0], (list, tuple)):
+        v = v[0]
     try:
-        s = str(s)
-        if '"ok":false' in s.replace(" ", ""):
-            return None
-        j = s.index(":", s.index('"balance"')) + 1
-        k = j
-        while k < len(s) and s[k] in " -.0123456789":
-            k += 1
-        return 1 if float(s[j:k]) < 100 else 0
+        balance, daily = float(v[0]), float(v[1])
     except Exception:
-        return None
+        return 0
+    full = DAYS * daily if daily > 0 else 100
+    if balance < full / 2:
+        return 2
+    if balance <= full:
+        return 1
+    return 0
 '''
+
+
+def join_power(v):
+    """本機假 IoTtalk 用的同一個規則（直接執行上面那段文字，不會兩份不一樣）。"""
+    ns = {}
+    exec(GUI_ODF_POWER, ns)
+    return [ns["run"](*v)]
+
 
 LEVEL_NAME = ["正常", "快撞了", "被擋住", "疑似碰撞", "確定碰撞"]
 FLAG_NAME = [(1, "前方太近"), (2, "車身震動"), (4, "沒有前進"), (8, "觸板壓下")]
@@ -175,5 +166,5 @@ LINKS = [
     dict(name="Ack（按鈕 → 認領）", ins=[("AlarmStation", "Button-I")], outs=[("ControlDesk", "Ack-O")], fn=None),
     dict(name="CarEvent（小車警報 → DormBot）", ins=[("ControlDesk", "CarEvent-I")], outs=[("DormLink", "CarEvent-O")], fn=None),
     dict(name="CarReply（DormBot 收到／LINE 認領）", ins=[("DormLink", "CarReply-I")], outs=[("ControlDesk", "CarReply-O")], fn=None),
-    dict(name="Join_PowerLow（電費偏低 → 燈慢閃）", ins=[("DormMeter", "Balance-I")], outs=[("AlarmStation", "PowerLow-O")], fn=join_power_low),
+    dict(name="Join_PowerLow（電費剩不到 7 天 → 燈閃）", ins=[("DormLink", "PowerUse-I")], outs=[("AlarmStation", "PowerLow-O")], fn=join_power),
 ]

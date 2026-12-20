@@ -1,7 +1,7 @@
 """自動測試：判斷邏輯 + 整條路（假小車 → 假 IoTtalk → 控制台 → 警報站 → 認領），以及和 DormBot 的連線。不需要車、不會真的傳 LINE。
 用法：python test_all.py        （或 pytest test_all.py）
 """
-import json
+import datetime
 import math
 import os
 import tempfile
@@ -13,11 +13,11 @@ import mock_iottalk
 from alarm_station import AlarmStation
 from control_desk import ControlDesk, Line, serve
 import dormlink
-from dormlink import DormLink, FakeMeter, event_text, parse_claim, photo_url
+from dormlink import DormLink, daily_use, event_text, parse_claim, photo_url, power_level, power_text
 from evidence import EvidenceBuilder, Resend, merge_evidence, to_evidence
 from sim_car import SimCar
 import wiring
-from wiring import GUI_JOIN_POWER_LOW, GUI_JOIN_RISK, GUI_ODF_FLAGS, GUI_ODF_LEVEL, join_power_low, join_risk, reasons
+from wiring import GUI_JOIN_RISK, GUI_ODF_FLAGS, GUI_ODF_LEVEL, GUI_ODF_POWER, join_power, join_risk, reasons
 
 HOST = os.environ.get("IOT_TEST_HOST", "127.0.0.1")    # 宿舍桌機用 [::1]（那台的 127.0.0.1 會被隨機斷線）
 
@@ -366,19 +366,93 @@ def test_end_to_end():
 
 
 # ---------- 和 DormBot 的連線 ----------
-def test_join_power_low():
-    """電費那條線的 join：貼到 GUI 的文字和本機的結果一樣；看不懂的資料回傳 None，不能出錯。"""
+def use_rows(balance, daily, days=7, end=1_800_000_000.0):
+    """假的過去紀錄：每天用 daily 元，最後剩 balance。"""
+    return [(end - 86400 * d, balance + daily * d) for d in range(days, -1, -1)]
+
+
+def test_power_rule():
+    """電費等級：一天 20 元 → 剩 140 以下閃、低於 70 更急。貼到 GUI 的函式、假 IoTtalk、DormLink 三邊要一樣；壞資料不能出錯。"""
     ns = {}
-    exec(GUI_JOIN_POWER_LOW, ns)
-    msg = lambda **kw: json.dumps(dict(type="query", req="a1b2c3d4", room="D203", ok=True, time="2026-12-19 20:00:00", **kw))
-    cases = [(msg(balance=812.5), 0), (msg(balance=99.9), 1), (msg(balance=100), 0), (msg(balance=-3.5), 1),
-             ('{"type":"query","ok":true,"balance":90}', 1), ('{"balance" : 90.0 , "ok": true}', 1),
-             (msg(balance=50).replace("true", "false"), None), ('{"type":"query","ok":false}', None),
-             ("亂打的字", None), ("", None), (None, None), (12, None), ('{"balance": "abc"}', None)]
-    for text, want in cases:
-        assert join_power_low([text]) == want == ns["run"]([text]) == ns["run"](text), text
-        assert ns["run"]([[text]]) == want                # 多包一層也可以
-    assert ns["run"]() is None
+    exec(GUI_ODF_POWER, ns)
+    run = ns["run"]
+    cases = [(500, 20, 0), (140.5, 20, 0), (140, 20, 1), (70, 20, 1), (69.9, 20, 2), (0, 20, 2), (-3, 20, 2),
+             (140, 50, 2), (300, 50, 1), (30, 2, 0),                       # 用得多的人早一點提醒，用得少的晚一點
+             (101, 0, 0), (100, 0, 1), (49, 0, 2)]                         # 還不知道每天用多少：先用 100 元當 7 天份
+    for balance, daily, want in cases:
+        assert run(balance, daily) == run([balance, daily]) == run([[balance, daily]]) == want, (balance, daily)
+        assert join_power([balance, daily]) == [want] and power_level(balance, daily) == want, (balance, daily)
+    assert run() == run(None) == run("abc", 1) == run([]) == 0
+
+
+def test_daily_use():
+    """從過去的餘額紀錄推每天用多少：儲值不算、超過 7 天的不看、不到一天先不算。"""
+    assert daily_use(use_rows(140, 20)) == 20
+    assert daily_use(use_rows(100, 20, days=30)) == 20
+    day = 86400
+    assert daily_use([(0, 100), (day, 80), (2 * day, 560), (3 * day, 540)]) == round(40 / 3, 2)      # 第二天儲值 500
+    old_heavy = [(d * day, 5000 - 100 * d) for d in range(10)] + [((10 + d) * day, 4000 - 10 * d) for d in range(8)]
+    assert daily_use(old_heavy) == 10                                      # 以前用得兇，最近 7 天省：看最近的
+    assert daily_use([]) == 0 and daily_use([(0, 100)]) == 0 and daily_use([(0, 100), (day / 2, 80)]) == 0
+    assert daily_use([("2026-12-18 20:00:00", 100), ("2026/12/20 20:00:00", 60), ("2026-12-19 20:00:00", None)]) == 20
+    assert daily_use([(datetime.datetime(2026, 12, 20), 60), (datetime.datetime(2026, 12, 18), 100)]) == 20     # 順序反過來也可以
+    assert "135 元" in power_text(135, 20) and "6 天" in power_text(135, 20) and "請快加值" in power_text(60, 20)
+    assert "天" not in power_text(90, 0)
+
+
+def test_dormlink_power():
+    """link.power：變嚴重才提醒一次；送失敗會重送，而且不影響小車事件；壞資料不會讓 Bot 當掉。"""
+    got = []
+    link = DormLink("http://127.0.0.1:1", got.append, power_resend_s=30)
+    link.dev = FakeDev({})
+    sent = lambda: [d for df, d in link.dev.pushed if df == "PowerUse-I"]
+    assert link.power(500, use_rows(500, 20)) is None
+    assert "記得加值" in link.power(135, use_rows(135, 20)) and link.power(130, use_rows(130, 20)) is None       # 同一級只提醒一次
+    assert "請快加值" in link.power(60, use_rows(60, 20))
+    assert link.power(560, use_rows(560, 20)) is None and "記得加值" in link.power(120, use_rows(120, 20))       # 儲值後又偏低：再提醒
+    assert link.power("abc") is None and link.power(None) is None and link.power(50, [("亂打", 1)]) is None
+    link.step(100.0); link.step(101.0)
+    assert sent() == [[120.0, 20.0]]                                        # 只送最新的一筆，不會每一輪都送
+    link.step(131.0)
+    assert len(sent()) == 2                                                 # 30 秒後重送
+    ok_push = link.dev.push
+
+    def boom(df, data):
+        if df == "PowerUse-I":
+            raise RuntimeError("連不上")
+        return ok_push(df, data)
+    link.dev.push = boom
+    link.power(60, use_rows(60, 20))
+    link.dev.script["CarEvent-O"] = [[531042, 4, 8, 1]]
+    link.step(140.0)
+    assert len(got) == 1 and ("CarReply-I", [531042, 1]) in link.dev.pushed      # 電費送不出去，小車事件照樣處理
+    link.dev.push = ok_push
+    link.step(141.0)
+    assert len(sent()) == 2
+    link.step(145.5)
+    assert sent()[-1] == [60.0, 20.0]
+
+
+def test_station_power_light():
+    """一顆燈：慢閃 / 快閃，小車恆亮優先。兩顆燈：電費閃 / 恆亮，小車那顆不受影響。"""
+    one, two, power = [], [], []
+    a, b = AlarmStation("http://127.0.0.1:1", one.append), AlarmStation("http://127.0.0.1:1", two.append, on_power=power.append)
+    for st in (a, b):
+        st.dev = FakeDev({})
+
+        def put(**kw):
+            st.dev.script.update({k.replace("_", "-"): [[v]] for k, v in kw.items()})
+            st.step()
+        put(PowerLow_O=1)
+        put(PowerLow_O=2)
+        put(Light_O=1)                                   # 電費快用完時小車又撞了
+        assert st.press() == "ack"                       # 按鈕先算小車的
+        put(Light_O=0)
+        assert st.press() == "low"                       # 再按才是電費「知道了」
+        put(PowerLow_O=1); put(PowerLow_O=2)             # 儲值一點又用掉：重新提醒
+        put(PowerLow_O=0)
+    assert one == [2, 3, 1, 3, 0, 3, 0]
+    assert two == [1, 0] and power == [1, 2, 0, 2, 0]
 
 
 def test_dormlink_text():
@@ -443,8 +517,7 @@ def test_dorm_end_to_end():
     station.start(tries=3)
     link = DormLink(server, got.append)
     link.start(tries=3)
-    meter = FakeMeter(server)
-    meter.start(tries=3)
+    balance = lambda b: link.power(b, use_rows(b, 20))        # 第 7 組的 Bot 拿到新的餘額（過去 7 天每天用 20 元）
     car = SimCar(server, f"http://{HOST}:{desk_port}", push_s=0.2)
     car.start(tries=3)
     try:
@@ -458,14 +531,19 @@ def test_dorm_end_to_end():
         assert wait(lambda: desk.view()["car_online"])
         assert link.claim() == (False, "目前沒有等待處理的小車警報")
 
-        meter.send(812.5); time.sleep(0.6)                    # 餘額正常：燈不動
+        assert balance(812.5) is None; time.sleep(0.8)        # 餘額正常：燈不動
         assert lights == []
-        meter.send(80)                                        # 偏低：慢閃
+        assert "6 天" in balance(135)                         # 剩不到 7 天份：慢閃，Bot 提醒加值
         assert wait(lambda: lights == [2])
         assert station.press() == "low" and lights == [2, 0]  # 按鈕 = 知道了：不閃，也不會被當成小車認領
-        meter.send(79); time.sleep(0.6)                       # 還是偏低：已經知道了，不再閃
+        assert balance(130) is None; time.sleep(0.8)          # 還是偏低：已經知道了，不再閃
         assert lights == [2, 0] and desk.view()["alarm"] is None
-        meter.send(500); time.sleep(0.6); meter.send(90)      # 儲值後又偏低：重新提醒
+        balance(60)                                           # 剩不到一半：變嚴重了，快閃
+        assert wait(lambda: lights == [2, 0, 3])
+        balance(500)                                          # 儲值：熄
+        assert wait(lambda: lights == [2, 0, 3, 0])
+        lights.clear(); lights += [2, 0]
+        balance(120)                                          # 又偏低：重新提醒
         assert wait(lambda: lights == [2, 0, 2])
 
         scene("crash", 2.0)                                   # 撞到：燈改成恆亮，DormBot 收到 4 級、有照片
@@ -498,10 +576,10 @@ def test_dorm_end_to_end():
         assert wait(lambda: len(got) == 4) and got[3]["status"] == 2 and got[3]["eid"] == got[2]["eid"]
         assert wait(lambda: desk.view()["alarm"]["ack_by"] == "現場按鈕")
         assert wait(lambda: lights == [2, 0, 2, 1, 2, 1, 2])  # 先等燈回到慢閃（12/19：沒等的話儲值訊息有時先到，燈直接熄，這個測試就時過時不過）
-        meter.send(600)                                       # 儲值了：燈全熄
+        balance(600)                                          # 儲值了：燈全熄
         assert wait(lambda: lights == [2, 0, 2, 1, 2, 1, 2, 0])
     finally:
-        car.stop(); meter.stop(); link.stop(); station.stop(); desk.stop()
+        car.stop(); link.stop(); station.stop(); desk.stop()
 
 
 if __name__ == "__main__":

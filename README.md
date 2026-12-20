@@ -3,7 +3,7 @@
 NYCU 物聯網課程（IoTtalk v1）期末專題，第 1 組和第 7 組合併。
 
 TurtleBot3 小車撞到東西，IoTtalk 算出警報等級，現場的紅燈亮，宿舍的 LINE Bot 傳通知。
-人在現場按大按鈕，或在 LINE 回「我來處理」，燈就熄。電費餘額太低時，同一盞燈會慢閃。
+人在現場按大按鈕，或在 LINE 回「我來處理」，燈就熄。電費照最近的用量剩不到 7 天份時，同一盞燈會閃。
 
 ![接線圖](接線圖/IoTtalk接線圖_兩組合併後.png)
 
@@ -14,8 +14,8 @@ TurtleBot3 小車撞到東西，IoTtalk 算出警報等級，現場的紅燈亮�
 ## 現在的狀態（2026-12-20）
 
 - 小車、控制台、警報站：已經用真車在 class.iottalk.tw 上跑通。
-- 和 DormBot 的三條線：`CarEvent`、`CarReply` 用模擬小車和 Bot 替身在 class.iottalk.tw 測過；`PowerLow` 只在電腦上模擬過。**都還沒接上真的 Bot**。
-- `python test_all.py` 15 項通過。
+- 和 DormBot 的三條線：用模擬小車、Bot 替身和筆電上的警報站在 class.iottalk.tw 全部測過。**還沒接上真的 Bot**。
+- `python test_all.py` 18 項通過。
 
 ## 在電腦上試（不需要車，不會傳 LINE）
 
@@ -30,7 +30,7 @@ Windows 可以直接雙擊 `啟動_電腦測試.cmd`。或開五個終端機：
 python mock_iottalk.py                 # 假 IoTtalk，狀態頁 http://127.0.0.1:9999/tree
 python control_desk.py --no-line       # 控制台，儀表板 http://127.0.0.1:8000/
 python alarm_station.py --mock         # 警報站，燈亮了按 Enter = 按按鈕
-python dormlink.py --fake-meter        # DormBot 替身，打「我來處理」或「餘額 80」
+python dormlink.py                     # DormBot 替身，打「我來處理」或「餘額 130」
 python sim_car.py --script demo        # 模擬小車，約 25 秒
 ```
 
@@ -73,7 +73,7 @@ python sim_car.py --script demo        # 模擬小車，約 25 秒
 | `AlarmStation.Button-I` → `ControlDesk.Ack-O` | 不用 |
 | `ControlDesk.CarEvent-I` → `DormLink.CarEvent-O` | 不用，四格照順序 x1–x4 |
 | `DormLink.CarReply-I` → `ControlDesk.CarReply-O` | 不用，兩格照順序 x1–x2 |
-| `DormMeter.Balance-I` → `AlarmStation.PowerLow-O` | `GUI_JOIN_POWER_LOW` |
+| `DormLink.PowerUse-I` → `AlarmStation.PowerLow-O` | IDF 函式 disabled；y1 = `GUI_ODF_POWER` |
 | `LineBot.Msg-I` → `DormMeter.Query-O` | DormBot 原本的 |
 | `DormMeter.Balance-I` → `LineBot.Msg-O` | DormBot 原本的 |
 

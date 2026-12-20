@@ -4,6 +4,7 @@
               等級 2 被擋住、3 疑似碰撞、4 確定碰撞；原因是位元（1 前方太近、2 車身震動、4 沒有前進、8 觸板壓下、16 有照片）
               狀態 1 等待認領、2 現場按鈕已認領、3 LINE 已認領；事件編號 0 = 目前沒有事件
   CarReply-I  送 [事件編號, 種類]      種類 1 = Bot 收到了、2 = LINE 上有人說「我來處理」
+  PowerUse-I  送 [餘額, 過去 7 天平均一天用多少]   警報站的燈：剩不到 7 天份就閃，剩不到一半更急
 
 放進 DormBot 的寫法：
     from dormlink import DormLink, event_text, photo_url, parse_claim
@@ -14,18 +15,22 @@
     eid = parse_claim(text)
     if eid is not None:
         ok, 回覆文字 = link.claim(eid or None)
+    # 每次拿到新的餘額時；過去紀錄 = [(時間, 餘額), ...]，從 Bot 的資料庫拿最近 7 天
+    提醒 = link.power(餘額, 過去紀錄)
+    if 提醒:
+        推播(提醒)                      # 「電費剩 135 元，最近平均一天用 20 元，大約還能用 6 天，記得加值」
 
 on_event 會在 DormLink 自己的執行緒裡被呼叫；同一個狀態只呼叫一次。LINE 的 token 和使用者 ID 不會經過 IoTtalk。
 
 電腦上當 DormBot 的替身（不傳 LINE，通知印在螢幕上）：
-    python dormlink.py --server http://127.0.0.1:9999 --fake-meter
-    打「我來處理」或「我來處理 531042」= LINE 認領；打「餘額 80」= 假電表送一筆餘額（要加 --fake-meter）
+    python dormlink.py --server http://127.0.0.1:9999
+    打「我來處理」或「我來處理 531042」= LINE 認領；打「餘額 130」= 電表送來一筆餘額；打「每天 20」= 改假的每天用量
 """
 import argparse
-import json
 import re
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 from iot_device import IoTDevice, flat
@@ -34,6 +39,7 @@ HERE = Path(__file__).resolve().parent
 LEVEL_NAME = ["正常", "快撞了", "被擋住", "疑似碰撞", "確定碰撞"]
 FLAG_NAME = [(1, "前方太近"), (2, "車身震動"), (4, "沒有前進"), (8, "觸板壓下")]
 HAS_PHOTO = 16
+DAYS = 7                    # 剩不到幾天份就提醒；和 wiring.py 的 GUI_ODF_POWER 相同
 STATUS_NAME = {1: "等待認領", 2: "現場有人按了按鈕", 3: "已在 LINE 上認領"}
 
 
@@ -60,13 +66,47 @@ def parse_claim(text):
     return None if m is None else int(m.group(1) or 0)
 
 
+def _seconds(t):
+    """時間可以是 datetime、秒數，或 "2026-12-20 14:00:00" 這種文字。"""
+    if isinstance(t, str):
+        t = datetime.fromisoformat(t.strip().replace("/", "-"))
+    return t.timestamp() if isinstance(t, datetime) else float(t)
+
+
+def daily_use(rows, days=DAYS):
+    """過去 days 天平均一天用多少錢。rows = [(時間, 餘額), ...]，順序不拘。
+    只加「變少」的部分，所以中間儲值過也算得對。紀錄不到一天回傳 0（白天晚上差很多，還不能算平均）。"""
+    r = sorted((_seconds(t), float(b)) for t, b in rows if b is not None)
+    r = [x for x in r if x[0] >= r[-1][0] - days * 86400 - 1]
+    span = (r[-1][0] - r[0][0]) / 86400 if r else 0
+    if span < 1:
+        return 0.0
+    return round(sum(max(0.0, a[1] - b[1]) for a, b in zip(r, r[1:])) / span, 2)
+
+
+def power_level(balance, daily):
+    """0 夠用、1 剩不到 DAYS 天份、2 剩不到一半。和 IoTtalk 上的函式同一個規則（燈看那邊，LINE 文字看這邊）。"""
+    full = DAYS * daily if daily > 0 else 100
+    return 2 if balance < full / 2 else 1 if balance <= full else 0
+
+
+def power_text(balance, daily):
+    s = f"電費剩 {balance:g} 元"
+    if daily > 0:
+        s += f"，最近平均一天用 {daily:g} 元，大約還能用 {max(0, int(balance / daily))} 天"
+    return s + ("，請快加值！" if power_level(balance, daily) == 2 else "，記得加值")
+
+
 class DormLink:
-    def __init__(self, server, on_event=None, mac_file=None, claim_s=10.0, resend_s=1.0):
-        self.dev = IoTDevice(server, "DormLink", ["CarEvent-O", "CarReply-I"], mac_file=mac_file)
+    def __init__(self, server, on_event=None, mac_file=None, claim_s=10.0, resend_s=1.0, power_resend_s=30.0):
+        self.dev = IoTDevice(server, "DormLink", ["CarEvent-O", "CarReply-I", "PowerUse-I"], mac_file=mac_file)
         self.on_event = on_event or (lambda ev: None)
         self.claim_s, self.resend_s = claim_s, resend_s
         self.event = None           # 最新一筆事件 dict(eid, level, flags, status)
         self._claim = None          # [事件編號, 重送到什麼時候, 上次送的時間]
+        self.power_resend_s = power_resend_s
+        self._power, self._power_sent_t = None, float("-inf")       # [餘額, 一天用多少]、上次送的時間
+        self._power_level = 0       # 上一次的電費等級（變嚴重才回傳提醒文字）
         self.lock = threading.Lock()
         self._stop = threading.Event()
 
@@ -116,6 +156,31 @@ class DormLink:
             self.dev.push("CarReply-I", reply)
         if fire:
             self.on_event(fire)
+        with self.lock:
+            power = self._power if now - self._power_sent_t >= self.power_resend_s else None
+        if power:                           # 定時重送：警報站晚開、GUI 重新綁定之後燈也會對
+            try:
+                sent_t = now if self.dev.push("PowerUse-I", power) else None
+            except Exception as e:          # 電費送不出去不能拖慢小車警報：5 秒後再試
+                print("[DormLink] 電費沒送出去，會重送：", repr(e), flush=True)
+                sent_t = now - self.power_resend_s + 5
+            with self.lock:
+                if sent_t is not None and power is self._power:
+                    self._power_sent_t = sent_t
+
+    def power(self, balance, rows=()):
+        """每次拿到新的餘額就呼叫（只用同一間房）。rows = 過去 7 天的 [(時間, 餘額), ...]。
+        不會卡住也不會出錯：數字先記著，由背景執行緒送。等級變嚴重時回傳要推播的文字，其他時候回傳 None。"""
+        try:
+            balance, daily = float(balance), daily_use(rows)
+        except (TypeError, ValueError) as e:
+            print("[DormLink] 餘額或紀錄看不懂，這筆不算：", repr(e), flush=True)
+            return None
+        level = power_level(balance, daily)
+        with self.lock:
+            self._power, self._power_sent_t = [balance, daily], float("-inf")
+            worse, self._power_level = level > self._power_level, level
+        return power_text(balance, daily) if worse else None
 
     def claim(self, eid=None):
         """LINE 上有人說「我來處理」。回傳 (有沒有送出, 要回給使用者的文字)。"""
@@ -135,28 +200,10 @@ class DormLink:
         return True, f"收到，小車警報 {eid} 由你處理"
 
 
-class FakeMeter:
-    """電腦測試用的假電表（正式環境是第 7 組的 DormMeter）：送一筆和他們格式相同的餘額。"""
-
-    def __init__(self, server, mac_file=None):
-        self.dev = IoTDevice(server, "DormMeter", ["Balance-I", "Query-O"], mac_file=mac_file)
-
-    def start(self, tries=None):
-        self.dev.register(tries=tries)
-
-    def send(self, balance, room="D203"):
-        msg = dict(type="query", req="test", room=room, ok=True, balance=float(balance), time=time.strftime("%Y-%m-%d %H:%M:%S"))
-        self.dev.push("Balance-I", [json.dumps(msg, ensure_ascii=False)])
-
-    def stop(self):
-        self.dev.deregister()
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", default="http://127.0.0.1:9999")
     ap.add_argument("--photo-base", default="http://127.0.0.1:8000", help="控制台的網址開頭，用來組照片網址")
-    ap.add_argument("--fake-meter", action="store_true", help="同時當假電表：打「餘額 80」送一筆餘額")
     a = ap.parse_args()
 
     def show(ev):
@@ -166,27 +213,26 @@ def main():
 
     link = DormLink(a.server, show, HERE / ".mac_dormlink")
     link.start()
-    meter = None
-    if a.fake_meter:
-        meter = FakeMeter(a.server, HERE / ".mac_fakemeter")
-        meter.start()
-    print("DormBot 替身啟動。打「我來處理」= LINE 認領" + ("；打「餘額 80」= 假電表送餘額" if meter else "") + "。Ctrl+C 結束。", flush=True)
+    daily = 20.0
+    print("DormBot 替身啟動。打「我來處理」= LINE 認領；打「餘額 130」= 電表送來餘額；打「每天 20」= 改成假裝過去 7 天每天用 20 元。Ctrl+C 結束。", flush=True)
     try:
         while True:
             text = input().strip()
             eid = parse_claim(text)
-            m = re.fullmatch(r"餘額\s*(-?\d+(?:\.\d+)?)", text)
+            m = re.fullmatch(r"(餘額|每天)\s*(-?\d+(?:\.\d+)?)", text)
             if eid is not None:
                 print("[LINE 回覆] " + link.claim(eid or None)[1], flush=True)
-            elif m and meter:
-                meter.send(float(m.group(1)))
-                print(f"假電表送出餘額 {m.group(1)} 元", flush=True)
+            elif m and m.group(1) == "每天":
+                daily = float(m.group(2))
+                print(f"假裝過去 {DAYS} 天每天用 {daily:g} 元", flush=True)
+            elif m:
+                now, b = time.time(), float(m.group(2))
+                tip = link.power(b, [(now - 86400 * d, b + daily * d) for d in range(DAYS, -1, -1)])
+                print(f"送出餘額 {b:g} 元" + (f"\n[LINE 推播（替身，沒有真的送）]\n{tip}" if tip else "（不用提醒）"), flush=True)
             elif text:
-                print("看不懂。可以打：我來處理、我來處理 531042" + ("、餘額 80" if meter else ""), flush=True)
+                print("看不懂。可以打：我來處理、我來處理 531042、餘額 130、每天 20", flush=True)
     except (KeyboardInterrupt, EOFError):
         link.stop()
-        if meter:
-            meter.stop()
 
 
 if __name__ == "__main__":

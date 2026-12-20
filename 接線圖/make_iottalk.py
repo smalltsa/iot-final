@@ -73,17 +73,17 @@ def ours():
 def merged():
     left = [("Burger", "小車", BLACK, [("Evidence-I", "感測結果 ×7", BLACK)]),
             ("AlarmStation", "警報站樹莓派", BLACK, [("Button-I", "大按鈕", BLACK)]),
-            ("DormLink", "加在 Bot 裡", RED, [("CarReply-I", "收到／認領 ×2", RED)]),
+            ("DormLink", "加在 Bot 裡", RED, [("CarReply-I", "收到／認領 ×2", RED), ("PowerUse-I", "餘額、每天用多少", RED)]),
             ("ControlDesk", "控制台筆電", BLACK, [("Alarm-I", "警報 0/1", BLACK), ("CarEvent-I", "警報內容 ×4", RED)]),
             ("DormMeter", "電表", BLUE, [("Balance-I", "餘額 JSON", BLUE)]),
             ("LineBot", "DormBot", BLUE, [("Msg-I", "指令 JSON", BLUE)])]
     right = [("ControlDesk", "控制台筆電", BLACK, [("Verdict-O", "警報等級 ×4", BLACK), ("Ack-O", "有人處理", BLACK), ("CarReply-O", "收到／認領 ×2", RED)]),
-             ("AlarmStation", "警報站樹莓派", BLACK, [("Light-O", "紅燈 0/1", BLACK), ("PowerLow-O", "電費偏低 0/1", RED)]),
+             ("AlarmStation", "警報站樹莓派", BLACK, [("Light-O", "紅燈 0/1", BLACK), ("PowerLow-O", "電費 0/1/2", RED)]),
              ("DormLink", "加在 Bot 裡", RED, [("CarEvent-O", "警報內容 ×4", RED)]),
              ("LineBot", "DormBot", BLUE, [("Msg-O", "結果 JSON", BLUE)]),
              ("DormMeter", "電表", BLUE, [("Query-O", "指令 JSON", BLUE)])]
     rows = [("Evidence-I", "Verdict-O", "Risk", BLACK, .5), ("Button-I", "Ack-O", "Ack", BLACK, .5), ("CarReply-I", "CarReply-O", "② CarReply：LINE 認領 → 燈熄", RED, .5),
-            ("Alarm-I", "Light-O", "Alarm", BLACK, .5), ("CarEvent-I", "CarEvent-O", "① CarEvent：撞車 → LINE 通知", RED, .36), ("Balance-I", "PowerLow-O", "③ PowerLow：電費低 → 燈慢閃", RED, .66),
+            ("Alarm-I", "Light-O", "Alarm", BLACK, .22), ("CarEvent-I", "CarEvent-O", "① CarEvent：撞車 → LINE 通知", RED, .36), ("PowerUse-I", "PowerLow-O", "③ PowerLow：電費剩不到 7 天 → 燈閃", RED, .42),
             ("Balance-I", "Msg-O", "你們的 Join 3", BLUE, .42), ("Msg-I", "Query-O", "你們的 Join 2", BLUE, .5)]
     return page("兩組合併後的接線（同一個 Project）", "第 7 組只多一個裝置 DormLink（紅色），原本的兩個裝置、兩條線照舊。", left, right, rows,
                 [(BLACK, "第 1 組原本的"), (BLUE, "第 7 組原本的"), (RED, "這次新增的三條線")])
