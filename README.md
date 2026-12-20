@@ -1,50 +1,96 @@
-# 陽明交大三校區逃脫（IoT 期末原型）
+# 小車碰撞偵測與多裝置警報 × DormBot
 
-三位玩家各拿一台 iPad（= 一個校區），互相傳送晶片、遠端幫彼此接線路、一起推理密碼，最後三人同時解鎖。
-投影上是 pygame 主畫面。所有動作的對錯都由 IoTtalk 的 join function 判斷。
+NYCU 物聯網課程（IoTtalk v1）期末專題，第 1 組和第 7 組合併。
+
+TurtleBot3 小車撞到東西，IoTtalk 算出警報等級，現場的紅燈亮，宿舍的 LINE Bot 傳通知。
+人在現場按大按鈕，或在 LINE 回「我來處理」，燈就熄。電費餘額太低時，同一盞燈會慢閃。
+
+![接線圖](接線圖/IoTtalk接線圖_兩組合併後.png)
+
+黑色是小車這邊，藍色是 DormBot，紅色是合併新增的三條線。
+
+**第 7 組請看 [給第7組/說明_怎麼接.md](給第7組/說明_怎麼接.md)**，只需要 `dormlink.py` 和 `iot_device.py` 兩個檔案。
+
+## 現在的狀態（2026-12-20）
+
+- 小車、控制台、警報站：已經用真車在 class.iottalk.tw 上跑通。
+- 和 DormBot 的三條線：程式寫好、在電腦上的假 IoTtalk 測過，**還沒接上真的 Bot**。
+- `python test_all.py` 15 項通過。
+
+## 在電腦上試（不需要車，不會傳 LINE）
+
+```
+pip install requests pillow
+python test_all.py
+```
+
+Windows 可以直接雙擊 `啟動_電腦測試.cmd`。或開五個終端機：
+
+```
+python mock_iottalk.py                 # 假 IoTtalk，狀態頁 http://127.0.0.1:9999/tree
+python control_desk.py --no-line       # 控制台，儀表板 http://127.0.0.1:8000/
+python alarm_station.py --mock         # 警報站，燈亮了按 Enter = 按按鈕
+python dormlink.py --fake-meter        # DormBot 替身，打「我來處理」或「餘額 80」
+python sim_car.py --script demo        # 模擬小車，約 25 秒
+```
+
+接正式的 IoTtalk：每個程式加 `--server https://class.iottalk.tw`。
 
 ## 檔案
-| 檔案 | 是什麼 | IoTtalk 角色 |
+
+| 檔案 | 跑在哪 | 做什麼 |
 |---|---|---|
-| `web/campus.html` | 校區頁面（iPad 用；`?room=A/B/C`） | 裝置 CampusA/B/C：Action-I、Unlock-I → ；→ View-O |
-| `core.py` | pygame 投影主畫面，保存整局狀態 | 裝置 CampusCore：RuleX-I、ViewX-I、Window-I → ；→ ResultX-O、Gate-O |
-| `wiring.py` | GUI 上的連線和 join function（room_join、final_join） | 之後直接貼進 IoTtalk GUI |
-| `mock_iottalk.py` | 本機假 IoTtalk（開發用，介面和課程 csmapi 相同） | 正式 demo 換成 class.iottalk.tw |
-| `web/puzzle.json` | 謎題資料（晶片、線路圖、日誌、答案） | — |
-| `autoplay.py` | 自動測試：程式扮演三個校區玩完一局（含故意做錯） | — |
+| `wiring.py` | — | 所有裝置、連線、要貼到 IoTtalk GUI 的函式 |
+| `burger_bridge.py`、`evidence.py` | 小車的樹莓派 | 讀 LiDAR、IMU、輪速、碰撞開關，送出感測結果；撞到時自己停車、拍照 |
+| `control_desk.py`、`web/` | 筆電 | 收警報等級、開警報、儀表板 |
+| `alarm_station.py` | 第二台樹莓派 | 紅燈和大按鈕 |
+| `dormlink.py` | DormBot 那台 | 小車警報和 LINE Bot 之間的裝置 |
+| `iot_device.py` | — | IoTtalk 裝置的小包裝，一個程式可以開多個裝置 |
+| `sim_car.py`、`mock_iottalk.py`、`test_all.py` | 筆電 | 模擬小車、假 IoTtalk、自動測試 |
+| `接線圖/` | — | IoTtalk 接線圖、樹莓派接腳圖 |
+| `實車測試/` | 筆電 → 小車 | 錄影當天用的啟動檔和工具 |
 
-## 台下駭客（12/02 新增）
-台下全班掃投影右下角的 QR code 當駭客：點校區＝投票＋集氣，氣滿就**鎖定**票數最高的校區。
-鎖定後 4 秒內資安中心（目前是 pygame 按 **S**，之後換 HoloLens）可以擋下；沒擋就打中：畫面倒轉 / 雜訊 / 禁言（6 秒）或偷 15 秒。
-被打中的人**狂搖 iPad** 可以提早解除（電腦測試：在校區視窗按 S，或網址加 `&debug=1` 出現測試按鈕）。
-時間到還沒逃出 = 台下駭客獲勝。平衡：開局 20 秒保護、鎖定間隔 25 秒、一局最多 6 次、防火牆 3 次、剛被鎖定的校區休息一次、答完題的校區不會被打。
-數字都在 `core.py` 開頭（也可用環境變數 HACK_WARN / HACK_COOLDOWN / HACK_QUIET / HACK_MAX 調）。
+`實車測試/` 裡的 `CAR_IP`、`STATION_IP`、`DESK_IP`、`STATION_USER`、`LAB_SUBNET` 是代號，要換成自己的位址和帳號才能跑。
 
-| 檔案 | 是什麼 |
+## 警報等級
+
+| 等級 | 意思 | 判斷 |
+|---|---|---|
+| 0 | 正常 | |
+| 1 | 快撞了 | 正在前進，前方有東西太近 |
+| 2 | 被擋住 | 叫它走、車沒有前進 |
+| 3 | 疑似碰撞 | 車身突然震動 |
+| 4 | 確定碰撞 | 車頭的開關被壓下 |
+
+2 級以上才開警報。
+
+## 在 IoTtalk GUI 上拉線
+
+| 線 | 函式 |
 |---|---|
-| `relay.py` | 筆電上的小伺服器（預設 8000）：提供網頁、把 `/api/...` 轉送到 IoTtalk（iPad 不會遇到跨網域問題）、收集台下點擊；本身是 IoTtalk 裝置 **Hackers**（Hack-I → / → HackView-O） |
-| `web/hacker.html` | 台下手機頁（`/h`）：每 2 秒才送一批點擊，省 tunnel 請求數 |
-| `test_hack.py` | `unit` = 遊戲邏輯測試；`live` = 走完整條 IoTtalk 路徑的整合測試 |
+| `Burger.Evidence-I` → `ControlDesk.Verdict-O` | IDF 函式 disabled；y1 = x1、y2 = x2、y3 = `GUI_ODF_LEVEL`、y4 = `GUI_ODF_FLAGS` |
+| `ControlDesk.Alarm-I` → `AlarmStation.Light-O` | 不用 |
+| `AlarmStation.Button-I` → `ControlDesk.Ack-O` | 不用 |
+| `ControlDesk.CarEvent-I` → `DormLink.CarEvent-O` | 不用，四格照順序 x1–x4 |
+| `DormLink.CarReply-I` → `ControlDesk.CarReply-O` | 不用，兩格照順序 x1–x2 |
+| `DormMeter.Balance-I` → `AlarmStation.PowerLow-O` | `GUI_JOIN_POWER_LOW` |
+| `LineBot.Msg-I` → `DormMeter.Query-O` | DormBot 原本的 |
+| `DormMeter.Balance-I` → `LineBot.Msg-O` | DormBot 原本的 |
 
-新增的 IoTtalk 線：`Join_Hack`（Hackers.Hack-I + CampusCore.HackRule-I → CampusCore.Attack-O）、`HackView`（CampusCore.HackView-I → Hackers.HackView-O）；
-`Action-I` 多了 op 6（搖晃，a = 攻擊編號），`RuleX-I` 第 11 欄 = 目前攻擊編號。
+函式的內容都在 `wiring.py`。在課程伺服器上試出來的幾件事：
 
-**還沒做**：HoloLens 防火牆頁（SecurityCenter 裝置）、tunnel（讓台下手機從外網連進來 + iPad 要 HTTPS 才能用搖晃感應）、真 iPad 搖晃門檻實測（網址 `&shake=14` 可調）。
+- GUI 的函式不能 `import`，而且一出錯，整個 Project 的資料都會停。
+- IDF 那一欄的函式，回傳值只算一個值。要輸出四個數字，就在 ODF 的每一格各放一個函式。
+- 程式結束時不要向伺服器取消註冊，不然 GUI 裡的裝置會被解除綁定。
+- 每個裝置的身分存在 `.mac_*` 檔，刪掉就要在 GUI 重新綁定。
 
-## 在電腦上試玩
-1. 雙擊 `啟動_電腦測試.cmd`：會開假 IoTtalk、pygame 視窗、三個校區視窗和狀態頁。
-2. 在 pygame 視窗按 **空白鍵** 開始。
-3. 三個瀏覽器視窗分別當交大、陽明、台南來玩；另一個視窗是台下駭客頁。狀態頁 `/tree` 可以看到每條 join 的輸入輸出。
+## 已知限制
 
-主持人按鍵（pygame 視窗）：空白鍵 開始／下一局、1 2 3 給交大／陽明／台南提示、R 回大廳、F 全螢幕、Esc 離開。
+- 控制台重開會忘記進行中的警報。
+- 車速慢的時候，IMU 分不出撞擊和一般行駛，所以 3 級在實車上幾乎不會出現。
+- 撞到有踢腳板的牆，開關可能壓不到，這時會是 2 級。
+- 本機停車是蓋掉遙控指令，不是安全機制。
 
-自動測試：開好假 IoTtalk 後，`set AUTOSTART=1` 再開 core.py，然後執行 `python autoplay.py`。
+## 舊的專題
 
-## 用 iPad 連（同一個 Wi-Fi）
-iPad 開 `http://<筆電IP>:9999/web/campus.html?room=A`（B、C 同理）。筆電防火牆要允許 9999 埠。
-
-## 換成正式 IoTtalk（下一步）
-1. 在 class.iottalk.tw 建 Device Model：CampusA/B/C（Action-I、Unlock-I、View-O）、CampusCore（RuleA-I…View C-I、Window-I、ResultA-O…、Gate-O）。
-2. GUI 專案照 `wiring.py` 的 LINKS 拉線，把 room_join / final_join 改寫成 `def run(*args)` 貼上。
-3. 校區頁加 `&server=https://class.iottalk.tw`；core.py 前 `set IOTTALK=https://class.iottalk.tw`。
-4. 先測：多欄位資料進 join 的格式、數字是否變 float、回傳 None 是否代表不輸出。
+這個 repo 原本是「三校區逃脫」，完整內容在 [`escape-room` 分支](../../tree/escape-room)。

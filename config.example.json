@@ -1,0 +1,7 @@
+{
+  "line_token": "填 LINE Developers 的 Channel access token",
+  "line_user_ids": ["填要收通知的 userId，可以多個"],
+  "public_url": "填 ngrok 給的 https 網址（指到本機 8000），不填就只傳文字",
+  "photo_key": "隨便一串字；小車端用 --photo-key 給同一串",
+  "max_push": 30
+}

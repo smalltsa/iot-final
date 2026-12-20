@@ -1,28 +1,25 @@
-"""本機假 IoTtalk —— 只用來在電腦上開發、測試。
+"""本機假 IoTtalk：只用來在電腦上開發、測試（改自逃脫遊戲原型的同名檔案）。
 
-實作課程 csmapi 的同一套 HTTP 介面（和 Dummy/csmapi.py、js/csmapi.js 一樣）：
+實作課程 csmapi 的同一套 HTTP 介面：
   POST   /<mac>          註冊   body {"profile": {...}}  → {"d_name", "password"}
   PUT    /<mac>/<df>     push   body {"data": [...]}
   GET    /<mac>/<df>     pull   → {"samples": [[timestamp, data]]}
   DELETE /<mac>          註銷
-連線與 join 照 wiring.py（= GUI 上的線）。另外：
-  /web/...   提供 iPad 網頁（web 資料夾）
-  /tree      狀態頁：每條線最後一次的輸入輸出（像簡化版的 GUI）
-正式 demo 換成 class.iottalk.tw：iPad 網頁加 ?server=https://class.iottalk.tw ，pygame 設 IOTTALK 環境變數。
+連線與 join 照 wiring.py（= GUI 上的線）。/tree 是狀態頁：每條線最後一次的輸入和輸出。
+正式上線換成 https://class.iottalk.tw（各程式的 --server）。
 用法：python mock_iottalk.py [port]   （預設 9999）
 """
-import html, json, mimetypes, os, sys, threading, time, uuid
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import html, json, sys, threading, time, uuid
+from http.server import BaseHTTPRequestHandler
 
 import wiring
+from httpserve import make_server
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-WEB = os.path.join(ROOT, "web")
 lock = threading.Lock()
 mac2dm = {}       # mac -> dm_name
 latest = {}       # (dm, df) -> [timestamp, data]
 fired = {}        # link name -> (time, inputs, output)
-events = []       # 最近的事件（/tree 顯示）
+events = []
 
 
 def ts():
@@ -35,7 +32,7 @@ def note(s):
 
 
 def fire(dm, df):
-    """某個 IDF 有新資料 → 重算所有用到它的線（輸入都到齊才算，和 IoTtalk 一樣）。"""
+    """某個 IDF 有新資料 → 重算所有用到它的線。"""
     for L in wiring.LINKS:
         if (dm, df) not in L["ins"]:
             continue
@@ -45,7 +42,7 @@ def fire(dm, df):
         args = [v[1] for v in vals]
         try:
             out = L["fn"](*args) if L["fn"] else args[0]
-        except Exception as e:  # join 寫錯時不要讓伺服器掛掉
+        except Exception as e:      # join 寫錯時不要讓伺服器掛掉
             note(f"{L['name']} 錯誤：{e!r}  輸入={args}")
             continue
         fired[L["name"]] = (time.strftime("%H:%M:%S"), args, out)
@@ -68,9 +65,6 @@ class H(BaseHTTPRequestHandler):
             body = body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", ctype)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -81,25 +75,11 @@ class H(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(n) or b"{}")
 
     def _parts(self):
-        p = [p for p in self.path.split("?")[0].split("/") if p]
-        return p[1:] if p[:1] == ["api"] else p      # 網頁一律打 /api/...（和 relay.py 相同）
-
-    def do_OPTIONS(self):
-        self._send(200, "")
+        return [p for p in self.path.split("?")[0].split("/") if p]
 
     def do_GET(self):
         p = self._parts()
-        if not p:
-            return self._redirect("/web/index.html")
-        if p[0] == "web":
-            f = os.path.normpath(os.path.join(WEB, *p[1:]))
-            if not f.startswith(WEB) or not os.path.isfile(f):
-                return self._send(404, {"error": "not found"})
-            ctype = mimetypes.guess_type(f)[0] or "application/octet-stream"
-            if ctype.startswith("text/") or ctype.endswith("javascript") or ctype.endswith("json"):
-                ctype += "; charset=utf-8"
-            return self._send(200, open(f, "rb").read(), ctype)
-        if p[0] == "tree":
+        if not p or p[0] == "tree":
             return self._send(200, tree_page(), "text/html; charset=utf-8")
         if len(p) == 2:
             with lock:
@@ -110,11 +90,6 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"samples": [s] if s else []})
         self._send(404, {"error": "bad path"})
 
-    def _redirect(self, to):
-        self.send_response(302)
-        self.send_header("Location", to)
-        self.end_headers()
-
     def do_POST(self):
         p = self._parts()
         if len(p) != 1:
@@ -123,7 +98,7 @@ class H(BaseHTTPRequestHandler):
         dm = prof.get("dm_name")
         with lock:
             mac2dm[p[0]] = dm
-        note(f"註冊 {dm}（{prof.get('d_name')}）")
+            note(f"註冊 {dm}")
         self._send(200, {"d_name": prof.get("d_name") or dm, "password": uuid.uuid4().hex})
 
     def do_PUT(self):
@@ -143,7 +118,7 @@ class H(BaseHTTPRequestHandler):
         p = self._parts()
         with lock:
             dm = mac2dm.pop(p[0], None) if p else None
-        note(f"註銷 {dm}")
+            note(f"註銷 {dm}")
         self._send(200, {"ok": True})
 
 
@@ -161,7 +136,7 @@ def tree_page():
             outs = "<br>".join(f"{d}.{f}" for d, f in L["outs"])
             rows.append(f"<tr><td>{html.escape(L['name'])}</td><td>{ins}</td><td>{outs}</td><td>{t}</td>"
                         f"<td><code>{html.escape(short(a))}</code></td><td><code>{html.escape(short(o))}</code></td></tr>")
-        devs = ", ".join(sorted(set(mac2dm.values()))) or "（無）"
+        devs = ", ".join(sorted(set(v for v in mac2dm.values() if v))) or "（無）"
         ev = "<br>".join(html.escape(e) for e in events[-15:][::-1])
     return f"""<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=1>
 <title>假 IoTtalk 狀態</title><style>body{{font:14px 'Microsoft JhengHei',sans-serif;margin:16px}}
@@ -171,8 +146,13 @@ table{{border-collapse:collapse}}td,th{{border:1px solid #ccc;padding:4px 8px;ve
 <h3>事件</h3><p>{ev}</p>"""
 
 
+def serve(port=9999):
+    srv = make_server(port, H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 9999
-    srv = ThreadingHTTPServer(("0.0.0.0", port), H)
-    print(f"假 IoTtalk 啟動：http://127.0.0.1:{port}   狀態頁 /tree   iPad 頁 /web/campus.html?room=A", flush=True)
-    srv.serve_forever()
+    print(f"假 IoTtalk 啟動：http://127.0.0.1:{port}/tree", flush=True)
+    make_server(port, H).serve_forever()

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>小車碰撞警報 儀表板</title>
+<style>
+  body { font: 18px "Microsoft JhengHei", sans-serif; margin: 0; background: #f4f5f7; color: #1a1a1a; }
+  header { padding: 14px 28px; background: #1f4e79; color: #fff; display: flex; justify-content: space-between; align-items: baseline; }
+  header h1 { font-size: 24px; margin: 0; }
+  main { display: grid; grid-template-columns: 1.1fr 1fr; gap: 20px; padding: 20px 28px; }
+  section { background: #fff; border: 1px solid #d0d4da; padding: 18px 22px; }
+  h2 { font-size: 18px; margin: 0 0 10px; color: #1f4e79; }
+  #level { display: flex; align-items: center; gap: 24px; }
+  #num { font: bold 120px Consolas, monospace; width: 150px; text-align: center; color: #fff; border-radius: 6px; }
+  #name { font-size: 44px; font-weight: bold; }
+  .muted { color: #666; }
+  table { border-collapse: collapse; width: 100%; font-size: 16px; }
+  td, th { border-bottom: 1px solid #e2e5ea; padding: 6px 8px; text-align: left; vertical-align: top; }
+  #alarm.on { border: 3px solid #d93025; }
+  #alarm.acked { border: 3px solid #2e9e5b; }
+  #photo { max-width: 100%; max-height: 260px; margin-top: 10px; border: 1px solid #d0d4da; }
+  .tag { display: inline-block; padding: 2px 10px; border-radius: 3px; color: #fff; font-weight: bold; }
+  pre { white-space: pre-wrap; margin: 0; font: 15px "Microsoft JhengHei", sans-serif; }
+</style>
+</head>
+<body>
+<header><h1>小車碰撞警報 儀表板</h1><span id="conn">連線中…</span></header>
+<main>
+  <section>
+    <h2>現在的等級（IoTtalk 的 join function 算的）</h2>
+    <div id="level"><div id="num">–</div><div><div id="name">–</div><div class="muted" id="why"></div><div class="muted" id="when"></div></div></div>
+  </section>
+  <section id="alarm">
+    <h2>警報</h2>
+    <div id="alarmBody" class="muted">目前沒有警報</div>
+    <img id="photo" hidden>
+  </section>
+  <section>
+    <h2>之前的警報</h2>
+    <table id="hist"><tr><th>#</th><th>時間</th><th>等級</th><th>原因</th><th>受理</th><th>照片</th></tr></table>
+  </section>
+  <section>
+    <h2>通知內容 <span class="muted" id="lineMode"></span></h2>
+    <table id="line"><tr><th>時間</th><th>內容</th><th>照片</th></tr></table>
+  </section>
+</main>
+<script>
+const COLOR = ["#2e9e5b", "#e0b400", "#f08a24", "#d93025", "#d93025"];
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+async function tick() {
+  let s;
+  try { s = await (await fetch("/api/state", {cache: "no-store"})).json(); }
+  catch (e) { document.getElementById("conn").textContent = "控制台沒有回應"; return; }
+  document.getElementById("conn").textContent = (s.car_online ? "小車連線中" : "沒有收到小車資料") + "　" + s.server;
+  const num = document.getElementById("num");
+  num.textContent = s.level; num.style.background = COLOR[s.level];
+  document.getElementById("name").textContent = s.level_name;
+  document.getElementById("why").textContent = s.reasons.length ? "原因：" + s.reasons.join("、") : "";
+  document.getElementById("when").textContent = s.t ? "更新：" + s.t : "";
+  const box = document.getElementById("alarm"), body = document.getElementById("alarmBody"), photo = document.getElementById("photo");
+  if (s.alarm) {
+    const a = s.alarm;
+    box.className = a.acked ? "acked" : "on";
+    body.className = "";
+    body.innerHTML = `<div style="font-size:30px;font-weight:bold">${a.acked ? "已受理（" + esc(a.ack_by) + "）" : "等待認領"}</div>` +
+      `<div>事件編號 ${a.eid}　DormBot：${a.bot_seen ? "已收到" : "還沒回報"}</div>` +
+      `<div>等級 ${a.level} ${esc(a.level_name)}　${esc(a.reasons.join("、"))}</div>` +
+      `<div class="muted">開始 ${esc(a.t_open)}${a.t_ack ? "　受理 " + esc(a.t_ack) : ""}</div>`;
+    if (a.photo) { if (photo.getAttribute("src") !== a.photo) photo.src = a.photo; photo.hidden = false; } else photo.hidden = true;
+  } else { box.className = ""; body.className = "muted"; body.textContent = "目前沒有警報"; photo.hidden = true; }
+  document.getElementById("hist").innerHTML = "<tr><th>#</th><th>時間</th><th>等級</th><th>原因</th><th>受理</th><th>照片</th></tr>" +
+    s.history.map(a => `<tr><td>${a.id}</td><td>${esc(a.t_open)}</td><td><span class="tag" style="background:${COLOR[a.level]}">${a.level}</span> ${esc(a.level_name)}</td><td>${esc(a.reasons.join("、"))}</td><td>${a.t_ack ? esc(a.t_ack) + "　" + esc(a.ack_by) : "—"}</td><td>${a.photo ? `<a href="${esc(a.photo)}" target="_blank">看</a>` : "—"}</td></tr>`).join("");
+  document.getElementById("lineMode").textContent = s.line_dry ? "（這台不傳 LINE，由 DormBot 推播）" : "";
+  document.getElementById("line").innerHTML = "<tr><th>時間</th><th>內容</th><th>照片</th></tr>" +
+    s.line.map(m => `<tr><td>${esc(m.t)}</td><td><pre>${esc(m.text)}</pre>${m.ok === true ? "" : '<div style="color:#d93025">' + esc(m.ok) + "</div>"}</td><td>${m.image ? "有" : "—"}</td></tr>`).join("");
+}
+tick(); setInterval(tick, 500);
+</script>
+</body>
+</html>

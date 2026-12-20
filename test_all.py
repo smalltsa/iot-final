@@ -1,0 +1,512 @@
+"""自動測試：判斷邏輯 + 整條路（假小車 → 假 IoTtalk → 控制台 → 警報站 → 認領），以及和 DormBot 的連線。不需要車、不會真的傳 LINE。
+用法：python test_all.py        （或 pytest test_all.py）
+"""
+import json
+import math
+import os
+import tempfile
+import time
+
+import requests
+
+import mock_iottalk
+from alarm_station import AlarmStation
+from control_desk import ControlDesk, Line, serve
+import dormlink
+from dormlink import DormLink, FakeMeter, event_text, parse_claim, photo_url
+from evidence import EvidenceBuilder, Resend, merge_evidence, to_evidence
+from sim_car import SimCar
+import wiring
+from wiring import GUI_JOIN_POWER_LOW, GUI_JOIN_RISK, GUI_ODF_FLAGS, GUI_ODF_LEVEL, join_power_low, join_risk, reasons
+
+HOST = os.environ.get("IOT_TEST_HOST", "127.0.0.1")    # 宿舍桌機用 [::1]（那台的 127.0.0.1 會被隨機斷線）
+
+
+# ---------- 判斷邏輯 ----------
+def test_join_levels():
+    lv = lambda moving, near, impact, stalled, contact: join_risk([7, 1, moving, near, impact, stalled, contact])[2]
+    assert lv(1, 0, 0, 0, 0) == 0
+    assert lv(0, 1, 0, 0, 0) == 0          # 停著、旁邊有東西：不算
+    assert lv(1, 1, 0, 0, 0) == 1
+    assert lv(1, 0, 0, 1, 0) == 2
+    assert lv(0, 0, 1, 0, 0) == 3
+    assert lv(1, 1, 1, 1, 1) == 4          # 觸板最優先
+    assert join_risk([7, 9, 1, 1, 0, 0, 1]) == [7, 9, 4, 1 + 8]
+    assert reasons(1 + 8) == ["前方太近", "觸板壓下"]
+
+
+def test_gui_join_same_as_local():
+    """貼到 GUI 的那份文字，結果要和 wiring.join_risk 一樣（一個 list 或攤開的七個參數都可以）。"""
+    ns = {}
+    exec(GUI_JOIN_RISK, ns)
+    for bits in range(32):
+        ev = [3, bits] + [(bits >> k) & 1 for k in range(5)]
+        assert ns["run"](ev) == join_risk(ev) == ns["run"](*ev)
+        assert ns["run"]([ev]) == join_risk(ev)          # 多包一層也可以
+    assert ns["run"]([1, 2]) is None and ns["run"]() is None and ns["run"](None) is None
+    assert ns["run"]([1, 2, None, 0, 0, 0, 0]) is None        # 資料不對：回傳 None，不能出錯（出錯會讓整個專案停掉）
+
+
+def test_gui_odf_functions_same_as_local():
+    """正式 IoTtalk 上實際在用的兩個 ODF 函式（y3 等級、y4 原因），結果要和 wiring.join_risk 一樣。"""
+    lv, fl = {}, {}
+    exec(GUI_ODF_LEVEL, lv)
+    exec(GUI_ODF_FLAGS, fl)
+    for bits in range(32):
+        ev = [3, bits] + [(bits >> k) & 1 for k in range(5)]
+        want = join_risk(ev)
+        assert [lv["run"](*ev), fl["run"](*ev)] == want[2:] == [lv["run"](ev), fl["run"](ev)]
+        assert [lv["run"](*[float(x) for x in ev]), fl["run"](*[float(x) for x in ev])] == want[2:]     # 數字變成 float 也一樣
+    for bad in ((), (None,), (1, 2), (1, 2, None, 0, 0, 0, 0)):
+        assert lv["run"](*bad) == 0 and fl["run"](*bad) == 0        # 資料不對：回 0，不能出錯（出錯會讓整個 Project 停掉）
+
+
+def scan(front, n=360):
+    return [front if min(i, n - i) <= 20 else 2.0 for i in range(n)], 0.0, 2 * math.pi / n
+
+
+def test_evidence_near_needs_three_frames_and_ignores_invalid():
+    b = EvidenceBuilder()
+    for _ in range(2):
+        b.update_scan(*scan(0.18), range_min=0.12)
+    assert b.snapshot(0)["near"] == 0
+    b.update_scan(*scan(0.18), range_min=0.12)
+    assert b.snapshot(0)["near"] == 1
+    b.update_scan(*scan(0.12), range_min=0.12)       # 剛好等於 range_min 是有效的點
+    assert b.front_min == 0.12
+    b.update_scan(*scan(0.0), range_min=0.0)         # range_min 是 0 時，0 還是量不到
+    assert b.front_min == 2.0
+    b.update_scan(*scan(0.0), range_min=0.12)        # 0 = 量不到，不能當成「很近」
+    assert b.snapshot(0)["near"] == 0 and b.front_min == 2.0      # 正前方量不到，只剩 21–30 度的 2.0 m
+    side = [0.1 if 80 <= i <= 100 else 2.0 for i in range(360)]     # 側面的牆不算
+    for _ in range(5):
+        b.update_scan(side, 0.0, 2 * math.pi / 360, range_min=0.05)
+    assert b.snapshot(0)["near"] == 0
+
+
+def test_evidence_impact_stall_contact():
+    b = EvidenceBuilder()
+    for _ in range(50):
+        b.update_imu(0.1, -0.1)
+    assert b.snapshot(0)["impact"] == 0
+    b.update_imu(12.0, 0.0)
+    assert b.snapshot(0)["impact"] == 1
+    assert b.snapshot(0.5)["impact"] == 1 and b.snapshot(1.5)["impact"] == 1    # 震一下之後維持 2 秒（四筆）
+    assert b.snapshot(2.1)["impact"] == 0
+    b.update_imu(float("nan"), 0.0); b.update_imu(0.0, float("inf"))            # 壞掉的數值不能讓之後都偵測不到
+    b.update_imu(12.0, 0.0)
+    assert b.snapshot(3.0)["impact"] == 1 and b.snapshot(5.1)["impact"] == 0
+    b.update_cmd(0.1, 0.0)
+    assert b.snapshot(5.0)["stalled"] == 0                           # 完全沒收到輪速：不能說它被擋住
+    for k in range(13):                                              # 輪速一直回報 0
+        b.update_odom(0.0, 5.0 + 0.1 * k)
+        if k == 5:
+            assert b.snapshot(5.5)["stalled"] == 0                   # 還不到 1 秒
+    assert b.snapshot(6.25)["stalled"] == 1
+    assert b.snapshot(7.5)["stalled"] == 0                           # 輪速斷了 1 秒以上：不判斷
+    g = EvidenceBuilder()                                            # 輪速中間斷過（0 秒、0.99 秒各一筆）：要重新計時
+    g.update_cmd(0.1, 0.0); g.update_odom(0.0, 0.0); g.snapshot(0.5); g.update_odom(0.0, 0.99)
+    assert g.snapshot(1.0)["stalled"] == 0
+    b.update_odom(0.1, 7.6)
+    assert b.snapshot(7.7)["stalled"] == 0
+    b.update_cmd(-0.1, 8.0); b.update_odom(-0.1, 8.0)                # 倒車不算「往前」
+    assert b.snapshot(8.1)["moving"] == 0
+    b.update_cmd(0.0, 8.2); b.update_odom(0.0, 8.2)
+    b.update_contact(True); b.update_contact(False)                  # 很短的一下也要留到下一次送出
+    s = b.snapshot(9.0)
+    assert s["contact"] == 1 and b.snapshot(10.9)["contact"] == 1 and b.snapshot(11.1)["contact"] == 0
+    f = EvidenceBuilder()                                            # 輪速回報過 0.1 之後就斷了：不能一直算「在前進」
+    f.update_odom(0.1, 0.0)
+    assert f.snapshot(0.2)["moving"] == 1 and f.snapshot(5.0)["moving"] == 0
+    assert to_evidence(5, 6, s) == [5, 6, 0, 0, 0, 0, 1]
+    # 還沒送出去的碰撞不能被下一筆正常資料蓋掉
+    assert merge_evidence([5, 6, 1, 1, 1, 0, 1], [5, 7, 0, 0, 0, 0, 0]) == [5, 7, 0, 0, 1, 0, 1]
+    assert merge_evidence([5, 6, 1, 0, 0, 1, 0], [5, 7, 1, 1, 0, 0, 0]) == [5, 7, 1, 1, 0, 1, 0]
+
+
+JPEG = b"\xff\xd8\xff\xe0" + b"0" * 64
+
+
+def test_evidence_pushing_with_spinning_wheels():
+    """12/19 實車：頂在牆腳、輪子空轉（輪速照樣有），只看輪速判不出「被擋住」。改看 LiDAR 距離有沒有再縮短。"""
+    b = EvidenceBuilder()
+    t = 0.0
+    for d in (0.40, 0.33, 0.26, 0.19, 0.16):                        # 正常靠近：每 0.5 秒近幾公分，輪速正常
+        b.update_scan(*scan(d), range_min=0.12); b.update_cmd(0.1, t); b.update_odom(0.1, t)
+        assert b.snapshot(t)["stalled"] == 0
+        t += 0.5
+    for k in range(4):                                               # 頂住了：距離停在 0.14，輪子還在轉
+        b.update_scan(*scan(0.14), range_min=0.12); b.update_cmd(0.1, t); b.update_odom(0.1, t)
+        s = b.snapshot(t)
+        assert s["stalled"] == (1 if k == 3 else 0), (k, s)          # 第 1.5 秒才算
+        t += 0.5
+    b.update_cmd(0.0, t)                                             # 指令停了就不算
+    assert b.snapshot(t)["stalled"] == 0
+    c = EvidenceBuilder()                                            # 離得還遠（0.30）慢慢開：距離不變也不算
+    for k in range(8):
+        c.update_scan(*scan(0.30), range_min=0.12); c.update_cmd(0.1, 0.5 * k); c.update_odom(0.1, 0.5 * k)
+    assert c.snapshot(4.0)["stalled"] == 0
+    d = EvidenceBuilder()                                            # 前方量不到（太近或太遠）：不判斷
+    for k in range(8):
+        d.update_scan(*scan(0.0), range_min=0.12); d.update_cmd(0.1, 0.5 * k); d.update_odom(0.1, 0.5 * k)
+    assert d.snapshot(4.0)["stalled"] == 0
+
+
+def test_desk_state_machine():
+    """控制台的警報流程，不連網路：直接餵等級和時間。"""
+    line = Line(dry=True)
+    d = ControlDesk("http://127.0.0.1:1", line, public_url="https://example.invalid", photos_dir=tempfile.mkdtemp(),
+                    clear_s=3.0, photo_wait_s=1.5, settle_s=1.0)
+    d.on_ack(99.0)                                        # 沒有警報時按按鈕：沒事
+    d.on_verdict([1, 0], 99.5)                            # 長度不對的資料：不理它
+    d.on_verdict([[1, 1, 3, 2]], 100.0)                   # 3 級（多包一層也可以）：開警報、燈要亮，但先等一下再通知
+    assert d.alarm["level"] == 3 and d.light_want == 1 and d._notify_if_ready(100.5) is None
+    d.on_ack(100.2)                                       # 警報剛開 0.2 秒就來的按鈕：是之前按的，不算
+    assert not d.alarm["acked"] and d.light_want == 1
+    d.on_verdict([1, 2, 4, 10], 100.6)                    # 馬上升到 4 級：等照片
+    assert d._notify_if_ready(100.7) is None
+    first = d.on_photo(JPEG, 100.8)
+    d.on_photo(JPEG, 100.85)                              # 觸板彈跳多拍的一張：不留
+    text, url = d._notify_if_ready(100.9)                 # 照片到了：只有這一則，而且是 4 級
+    assert url.endswith(first)
+    assert "等級 4" in text and url.startswith("https://example.invalid/photos/") and d.pending_photo is None
+    d.on_verdict([1, 3, 4, 8], 101.0)
+    assert d._notify_if_ready(105.0) is None              # 同一筆警報不重複通知
+    d.on_ack(106.0)
+    assert d.alarm["acked"] and d.light_want == 0
+    d.on_verdict([1, 4, 0, 0], 107.0); d._clear_if_done(109.0)
+    assert d.alarm is not None                            # 回到正常還不到 3 秒
+    d._clear_if_done(110.1)
+    assert d.alarm is None and len(d.history) == 1
+
+    d.on_verdict([1, 5, 2, 4], 120.0)                     # 第二筆：2 級，過了等待時間送一則
+    assert d._notify_if_ready(120.5) is None and "等級 2" in d._notify_if_ready(121.1)[0]
+    d.on_verdict([1, 6, 4, 8], 130.0)                     # 很久以後才升到 4 級：再通知一次；沒有照片就只有文字
+    assert d._notify_if_ready(130.5) is None
+    text, url = d._notify_if_ready(131.6)
+    assert "等級 4" in text and url is None               # 上一筆用過的照片不會被拿來用
+    d.on_verdict([1, 7, 0, 0], 140.0); d._clear_if_done(150.0)
+    assert d.alarm is not None and not d.alarm["acked"]   # 沒人認領就一直留著
+    d.on_ack(151.0); d._clear_if_done(151.1)
+    assert d.alarm is None
+
+    early = d.on_photo(JPEG, 160.0)                       # 照片比判斷結果早到：下一筆 4 級用它，而且只用一次
+    d.on_verdict([1, 8, 4, 8], 160.5)
+    assert d.alarm["photo"] == early and d.pending_photo is None and d._notify_if_ready(160.5)[1].endswith(early)
+    d.on_ack(162.0); d.on_verdict([1, 9, 0, 0], 163.0); d._clear_if_done(166.1)
+    d.on_verdict([1, 10, 4, 8], 167.0)                    # 7 秒後再撞：不能拿到上一筆的照片
+    assert d.alarm["id"] == 4 and d.alarm["photo"] is None
+    d.on_ack(168.0); d.on_verdict([1, 11, 0, 0], 169.0)
+    d.on_verdict([1, 12, 3, 2], 170.0)                    # 認領後等級回到過正常，1 秒後又出事：算新的一筆
+    assert d.alarm["id"] == 5 and not d.alarm["acked"] and d.light_want == 1 and len(d.history) == 4
+    d.on_ack(171.0); d.on_verdict([1, 13, 4, 10], 171.5)  # 認領了但等級一直沒降下來：還是同一筆，不再通知
+    assert d.alarm["id"] == 5 and d.alarm["level"] == 4 and d._notify_if_ready(180.0) is None
+
+
+def test_resend_after_outage():
+    """斷線幾秒、中間撞了又彈開：恢復後不能只有一筆帶著碰撞（控制台可能剛好沒讀到）。"""
+    r = Resend(hold_s=2.0)
+    quiet = [7, 20, 0, 0, 0, 0, 0]
+    assert r.apply(quiet, 10.0) == quiet                             # 平常：不動
+    r.delivered_late([7, 19, 1, 1, 0, 0, 0], 10.0)                   # 補送的那筆沒有碰撞類的 1：不用多送
+    assert r.apply(quiet, 10.5) == quiet
+    r.delivered_late([7, 21, 1, 1, 0, 1, 1], 11.0)                   # 補送成功，裡面有「被擋住」和「觸板」
+    assert r.apply([7, 22, 0, 1, 0, 0, 0], 11.5) == [7, 22, 0, 1, 0, 1, 1]      # 之後的每一筆都帶著，其他欄位用新的
+    assert r.apply([7, 25, 0, 0, 1, 0, 0], 12.9) == [7, 25, 0, 0, 1, 1, 1]
+    assert r.apply(quiet, 13.0) == quiet and r.ev is None            # 滿 2 秒：結束
+
+
+class FakeDev:
+    """假的 IoTtalk 裝置：pull 照劇本回傳（"err" = 這次讀失敗），push 記下來。"""
+    state = "RESUME"
+
+    def __init__(self, script):
+        self.script, self.pushed = {k: list(v) for k, v in script.items()}, []
+
+    def register(self, tries=None):
+        pass
+
+    def pull(self, df):
+        v = self.script[df].pop(0) if self.script.get(df) else None
+        if v == "err":
+            raise RuntimeError("連不上")
+        return v
+
+    def push(self, df, data):
+        self.pushed.append((df, list(data)))
+        return True
+
+    def deregister(self):
+        pass
+
+
+def test_desk_restart_and_network():
+    """12/20 Codex 審查出來的三件事，不連網路。"""
+    def desk(script):
+        d = ControlDesk("http://127.0.0.1:1", Line(dry=True), photos_dir=tempfile.mkdtemp(), min_ack_s=0.0)
+        d.dev = FakeDev(script)
+        d._baseline = {"Verdict-O", "Ack-O", "CarReply-O"}           # = start() 做的事（不開執行緒）
+        for df in sorted(d._baseline):
+            d._pull(df)
+        return d
+
+    # 1. 啟動時剛好讀失敗：之後第一次讀到的還是「上次留下的舊資料」，不能開警報、舊的按鈕也不能算
+    d = desk({"Verdict-O": ["err", [9, 9, 4, 8], [9, 10, 4, 8]], "Ack-O": ["err", None, [1]]})
+    d.step(100.0)
+    assert d.alarm is None                                           # 舊的 4 級：丟掉
+    d.step(100.5)
+    assert d.alarm is not None and d.alarm["level"] == 4             # 這筆才是新的
+    d.step(101.0)
+    assert not d.alarm["acked"]                                      # 舊的按鈕：丟掉，不能把新警報關掉
+    # 啟動時讀成功的話，之後的第一筆就要算
+    d = desk({"Verdict-O": [[9, 9, 4, 8], [9, 10, 2, 4]]})
+    d.step(100.0)
+    assert d.alarm is not None and d.alarm["level"] == 2
+
+    # 2. 燈的值沒變也要定時再送（警報站重開後伺服器上可能沒有值）
+    d = desk({})
+    for t in (100.0, 100.2, 101.0, 102.1, 102.3):
+        d.step(t)
+    assert [p for p in d.dev.pushed if p[0] == "Alarm-I"] == [("Alarm-I", [0]), ("Alarm-I", [0])]
+
+    # 3. 上一筆已受理、等級也降下來了，但還沒過 3 秒就又撞：這張照片是下一筆的
+    d = desk({})
+    first = d.on_photo(JPEG, 199.5)
+    d.on_verdict([1, 1, 4, 8], 200.0)
+    d.on_ack(201.0); d.on_verdict([1, 2, 0, 0], 202.0)
+    second = d.on_photo(JPEG, 203.0)
+    d.on_verdict([1, 3, 4, 8], 203.3)
+    assert d.alarm["id"] == 2 and d.alarm["photo"] == second and d.history[-1]["photo"] == first
+
+
+def test_station_button():
+    """按鈕：燈沒亮時不送；送失敗要講，不能印「已送出」。"""
+    st = AlarmStation("http://127.0.0.1:1")
+    st.dev = FakeDev({})
+    assert st.press() == "idle" and st.dev.pushed == []              # 沒有警報：不送
+    st.light = 1
+    assert st.press() == "ack" and st.dev.pushed == [("Button-I", [1])]
+    st.dev.push = lambda df, data: False                             # 專案暫停中
+    assert st.press() == "fail"
+
+    def boom(df, data):
+        raise RuntimeError("連不上")
+    st.dev.push = boom
+    assert st.press() == "fail"
+
+
+# ---------- 整條路 ----------
+def wait(cond, timeout=6.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_end_to_end():
+    port, desk_port = 19999, 18000
+    mock_iottalk.serve(port)
+    server = f"http://{HOST}:{port}"
+    lights = []
+    line = Line(dry=True)
+    desk = ControlDesk(server, line, public_url="https://example.invalid", photos_dir=tempfile.mkdtemp(), clear_s=0.5,
+                       photo_wait_s=1.0, settle_s=0.3, min_ack_s=0.1)
+    desk.start(tries=3)
+    serve(desk, desk_port)
+    station = AlarmStation(server, lights.append)
+    station.start(tries=3)
+    car = SimCar(server, f"http://{HOST}:{desk_port}", push_s=0.2)
+    car.start(tries=3)
+    try:
+        def scene(name, sec):
+            car.set_scene(name)
+            for _ in range(int(sec / 0.1)):
+                car.tick(0.1)
+                time.sleep(0.03)
+
+        scene("normal", 1.0)
+        assert wait(lambda: desk.view()["car_online"]) and desk.view()["level"] == 0 and desk.view()["alarm"] is None
+
+        scene("near", 1.5)                                    # 等級 1：不開警報、不傳 LINE
+        assert wait(lambda: desk.view()["level"] == 1)
+        assert desk.view()["alarm"] is None and line.sent == [] and lights == []
+
+        scene("normal", 0.5)
+        scene("blocked", 2.5)                                 # 等級 2：開警報、燈亮、LINE 一則
+        assert wait(lambda: desk.view()["alarm"] is not None)
+        assert desk.view()["alarm"]["level"] == 2 and "沒有前進" in desk.view()["alarm"]["reasons"]
+        assert wait(lambda: lights == [1]) and wait(lambda: len(line.sent) == 1)
+        assert "等級 2" in line.sent[0]["text"] and line.sent[0]["image"] is None
+
+        scene("stop", 1.0)                                    # 沒人認領：等級回到 0，警報還在
+        assert desk.view()["level"] == 0 and desk.view()["alarm"] is not None and not desk.view()["alarm"]["acked"]
+
+        station.press()                                       # 認領：燈熄、顯示已受理，之後這筆結束
+        assert wait(lambda: lights == [1, 0])
+        assert wait(lambda: desk.view()["alarm"] is None and len(desk.view()["history"]) == 1)
+        assert desk.view()["history"][0]["acked"]
+
+        scene("normal", 0.5)
+        scene("crash", 2.0)                                   # 等級 4：新警報，LINE 附照片
+        assert wait(lambda: desk.view()["alarm"] is not None and desk.view()["alarm"]["level"] == 4)
+        assert wait(lambda: len(line.sent) == 2)
+        assert "等級 4" in line.sent[1]["text"] and line.sent[1]["image"].startswith("https://example.invalid/photos/")
+        assert desk.view()["alarm"]["photo"] and wait(lambda: lights == [1, 0, 1])
+        assert len(line.sent) == 2                            # 同一筆警報不重複通知
+
+        station.press(); scene("stop", 2.8)                   # 觸板的 1 會維持 2 秒，之後等級才回到 0
+        assert wait(lambda: desk.view()["alarm"] is None and len(desk.view()["history"]) == 2)
+        station.press()                                       # 沒有警報時按按鈕：沒事
+        time.sleep(0.5)
+        assert desk.view()["alarm"] is None and len(line.sent) == 2
+    finally:
+        car.stop(); station.stop(); desk.stop()
+
+
+# ---------- 和 DormBot 的連線 ----------
+def test_join_power_low():
+    """電費那條線的 join：貼到 GUI 的文字和本機的結果一樣；看不懂的資料回傳 None，不能出錯。"""
+    ns = {}
+    exec(GUI_JOIN_POWER_LOW, ns)
+    msg = lambda **kw: json.dumps(dict(type="query", req="a1b2c3d4", room="D203", ok=True, time="2026-12-19 20:00:00", **kw))
+    cases = [(msg(balance=812.5), 0), (msg(balance=99.9), 1), (msg(balance=100), 0), (msg(balance=-3.5), 1),
+             ('{"type":"query","ok":true,"balance":90}', 1), ('{"balance" : 90.0 , "ok": true}', 1),
+             (msg(balance=50).replace("true", "false"), None), ('{"type":"query","ok":false}', None),
+             ("亂打的字", None), ("", None), (None, None), (12, None), ('{"balance": "abc"}', None)]
+    for text, want in cases:
+        assert join_power_low([text]) == want == ns["run"]([text]) == ns["run"](text), text
+        assert ns["run"]([[text]]) == want                # 多包一層也可以
+    assert ns["run"]() is None
+
+
+def test_dormlink_text():
+    assert dormlink.LEVEL_NAME == wiring.LEVEL_NAME and dormlink.FLAG_NAME == wiring.FLAG_NAME     # 兩邊各有一份，要一樣
+    assert parse_claim("我來處理") == 0 and parse_claim(" 我來處理 531042 ") == 531042 and parse_claim("我來處理#531042") == 531042
+    assert parse_claim("查詢") is None and parse_claim("我來處理一下") is None and parse_claim("") is None
+    ev = dict(eid=531042, level=4, flags=8 + 16, status=1)
+    assert "等級 4 確定碰撞" in event_text(ev) and "觸板壓下" in event_text(ev) and "我來處理 531042" in event_text(ev)
+    assert photo_url(ev, "https://x.example/") == "https://x.example/photos/e/531042.jpg" and photo_url(ev, None) is None
+    assert photo_url(dict(ev, flags=8), "https://x.example") is None
+    assert "現場" in event_text(dict(ev, status=2)) and "LINE" in event_text(dict(ev, status=3))
+
+
+def test_desk_car_event():
+    """控制台給 DormBot 的事件和 DormBot 的回覆，不連網路。"""
+    d = ControlDesk("http://127.0.0.1:1", Line(dry=True), photos_dir=tempfile.mkdtemp(), settle_s=1.0, photo_wait_s=1.5)
+    assert d.event_want == [0, 0, 0, 0]
+    d.on_verdict([1, 1, 3, 2], 100.0)
+    eid = d.alarm["eid"]
+    assert d.event_want == [0, 0, 0, 0]                   # 還在等（可能馬上升級）：先不送
+    d.on_verdict([1, 2, 4, 10], 100.3)
+    d.on_photo(JPEG, 100.5)
+    assert d._notify_if_ready(100.6) is not None
+    assert d.event_want == [eid, 4, 10 + 16, 1]           # 只送一次，而且是 4 級、有照片
+    assert d.photo_by_eid(eid) == d.alarm["photo"] and d.photo_by_eid(eid + 1) is None
+    d.on_car_reply([eid + 1, 2], 101.0)                   # 編號不對的認領：不理
+    d.on_car_reply([eid], 101.0); d.on_car_reply(None, 101.0); d.on_car_reply(["x", 2], 101.0)      # 壞資料：不能出錯
+    assert not d.alarm["acked"] and not d.alarm["bot_seen"]
+    d.on_car_reply([[eid, 1]], 101.2)                     # Bot 收到了：不算認領
+    assert d.alarm["bot_seen"] and not d.alarm["acked"] and d.light_want == 1
+    d.on_car_reply([eid, 2], 102.0)                       # LINE 認領：燈熄
+    assert d.alarm["acked"] and d.alarm["ack_by"] == "LINE" and d.light_want == 0 and d.event_want == [eid, 4, 26, 3]
+    d.on_ack(103.0)                                       # 之後再按實體按鈕：不變
+    assert d.alarm["ack_by"] == "LINE" and d.view()["alarm"]["eid"] == eid
+    d.on_verdict([1, 3, 0, 0], 104.0); d._clear_if_done(108.0)
+
+    d.on_verdict([1, 4, 2, 4], 110.0)                     # 第二筆：實體按鈕認領
+    eid2 = d.alarm["eid"]
+    d.on_car_reply([eid, 2], 110.6)                       # 上一筆的舊認領：不能把這一筆關掉
+    assert not d.alarm["acked"]
+    assert d._notify_if_ready(111.1) is not None and d.event_want == [eid2, 2, 4, 1]
+    d.on_ack(112.0)
+    assert d.alarm["ack_by"] == "現場按鈕" and d.event_want == [eid2, 2, 4, 2]
+    d.on_verdict([1, 5, 0, 0], 113.0); d._clear_if_done(117.0)
+
+    d.on_verdict([1, 6, 2, 4], 120.0)                     # 第三筆：還沒通知就被按掉 → DormBot 那邊什麼都不用知道
+    d.on_ack(120.6)
+    assert d.alarm["acked"] and d._notify_if_ready(125.0) is None and d.event_want == [eid2, 2, 4, 2]
+
+
+def test_dorm_end_to_end():
+    """整條路加上 DormBot：撞到 → DormBot 收到事件 → LINE 認領 → 燈熄；電費偏低 → 燈慢閃 → 按鈕 = 知道了。"""
+    port, desk_port = 19998, 18001
+    mock_iottalk.serve(port)
+    server = f"http://{HOST}:{port}"
+    lights, got = [], []
+    desk = ControlDesk(server, Line(dry=True), photos_dir=tempfile.mkdtemp(), clear_s=0.5, photo_wait_s=1.0, settle_s=0.3,
+                       min_ack_s=0.1)
+    desk.start(tries=3)
+    serve(desk, desk_port)
+    station = AlarmStation(server, lights.append)
+    station.start(tries=3)
+    link = DormLink(server, got.append)
+    link.start(tries=3)
+    meter = FakeMeter(server)
+    meter.start(tries=3)
+    car = SimCar(server, f"http://{HOST}:{desk_port}", push_s=0.2)
+    car.start(tries=3)
+    try:
+        def scene(name, sec):
+            car.set_scene(name)
+            for _ in range(int(sec / 0.1)):
+                car.tick(0.1)
+                time.sleep(0.03)
+
+        scene("normal", 1.0)
+        assert wait(lambda: desk.view()["car_online"])
+        assert link.claim() == (False, "目前沒有等待處理的小車警報")
+
+        meter.send(812.5); time.sleep(0.6)                    # 餘額正常：燈不動
+        assert lights == []
+        meter.send(80)                                        # 偏低：慢閃
+        assert wait(lambda: lights == [2])
+        assert station.press() == "low" and lights == [2, 0]  # 按鈕 = 知道了：不閃，也不會被當成小車認領
+        meter.send(79); time.sleep(0.6)                       # 還是偏低：已經知道了，不再閃
+        assert lights == [2, 0] and desk.view()["alarm"] is None
+        meter.send(500); time.sleep(0.6); meter.send(90)      # 儲值後又偏低：重新提醒
+        assert wait(lambda: lights == [2, 0, 2])
+
+        scene("crash", 2.0)                                   # 撞到：燈改成恆亮，DormBot 收到 4 級、有照片
+        assert wait(lambda: desk.view()["alarm"] is not None and desk.view()["alarm"]["level"] == 4)
+        assert wait(lambda: lights == [2, 0, 2, 1])
+        assert wait(lambda: len(got) == 1)
+        eid = desk.view()["alarm"]["eid"]
+        assert got[0]["eid"] == eid and got[0]["level"] == 4 and got[0]["status"] == 1 and got[0]["flags"] & 8 and got[0]["flags"] & 16
+        assert wait(lambda: desk.view()["alarm"]["bot_seen"]) and not desk.view()["alarm"]["acked"]
+        r = requests.get(f"http://{HOST}:{desk_port}/photos/e/{eid}.jpg", timeout=5)      # DormBot 用事件編號拿照片
+        assert r.status_code == 200 and r.content[:2] == b"\xff\xd8"
+        assert requests.get(f"http://{HOST}:{desk_port}/photos/e/{eid + 1}.jpg", timeout=5).status_code == 404
+
+        assert not link.claim(eid + 1)[0]                     # LINE 上打錯編號：不算
+        time.sleep(0.5)
+        assert not desk.view()["alarm"]["acked"]
+        assert link.claim()[0]                                # LINE 上「我來處理」：燈不再恆亮（電費還是偏低，所以回到慢閃）
+        assert wait(lambda: desk.view()["alarm"] and desk.view()["alarm"]["acked"] and desk.view()["alarm"]["ack_by"] == "LINE")
+        assert wait(lambda: lights == [2, 0, 2, 1, 2])
+        assert wait(lambda: len(got) == 2) and got[1]["eid"] == eid and got[1]["status"] == 3
+        assert link.claim() == (False, "目前沒有等待處理的小車警報")
+
+        scene("stop", 2.8)
+        assert wait(lambda: desk.view()["alarm"] is None and len(desk.view()["history"]) == 1)
+        scene("normal", 0.5)
+        scene("crash", 2.0)                                   # 再撞一次：這次按實體按鈕，DormBot 會知道現場有人處理了
+        assert wait(lambda: len(got) == 3) and got[2]["status"] == 1 and got[2]["eid"] != eid
+        assert wait(lambda: lights == [2, 0, 2, 1, 2, 1])
+        assert station.press() == "ack"
+        assert wait(lambda: len(got) == 4) and got[3]["status"] == 2 and got[3]["eid"] == got[2]["eid"]
+        assert wait(lambda: desk.view()["alarm"]["ack_by"] == "現場按鈕")
+        assert wait(lambda: lights == [2, 0, 2, 1, 2, 1, 2])  # 先等燈回到慢閃（12/19：沒等的話儲值訊息有時先到，燈直接熄，這個測試就時過時不過）
+        meter.send(600)                                       # 儲值了：燈全熄
+        assert wait(lambda: lights == [2, 0, 2, 1, 2, 1, 2, 0])
+    finally:
+        car.stop(); meter.stop(); link.stop(); station.stop(); desk.stop()
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            fn()
+            print("通過", name, flush=True)
+    print("全部通過")

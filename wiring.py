@@ -1,109 +1,179 @@
-"""IoTtalk GUI 上的連線與 join function（本機假 IoTtalk 會照這個檔案運作）。
+"""IoTtalk GUI 上的裝置、連線與 join function（本機假 IoTtalk 會照這個檔案運作）。
 
-每個 join 都寫成之後可以直接貼進 IoTtalk GUI 的樣子：不 import、不用全域變數、不存狀態，
-只根據「這一次」收到的參數算出結果。回傳 None 代表不輸出。
-（正式上 class.iottalk.tw 時，GUI 的 join 寫法是 def run(*args)，參數順序依 GUI 上的連線順序，
- 數字可能變成 float，所以這裡一律先 int()。）
+裝置（Device Model）與 Device Feature
+  Burger        小車           IDF  Evidence-I  int x 7   [session, seq, moving, near, impact, stalled, contact]
+  ControlDesk   控制台（筆電）  ODF  Verdict-O   int x 4   [session, seq, level, flags]
+                               IDF  Alarm-I     int       0 正常、1 警報（給別組的燈）
+                               ODF  Ack-O       int       1 = 有人按了「我來處理」
+                               IDF  CarEvent-I  int x 4   [事件編號, 等級, 原因, 狀態]（給 DormBot；狀態 1 等待、2 按鈕已認領、3 LINE 已認領）
+                               ODF  CarReply-O  int x 2   [事件編號, 種類]（1 = DormBot 收到、2 = LINE 上有人認領）
+  AlarmStation  警報站（第二台樹莓派，也是別組裝置的替身）
+                               ODF  Light-O     int       0 關、1 亮
+                               IDF  Button-I    int       1 = 按下
+                               ODF  PowerLow-O  int       1 = 電費偏低（燈慢閃）、0 = 正常
+  DormLink      DormBot 多註冊的裝置（dormlink.py，跑在 DormBot 那台）
+                               ODF  CarEvent-O  int x 4
+                               IDF  CarReply-I  int x 2
+  DormLineBot / DormMeter  原本 DormBot 的兩個裝置（Msg-I、Msg-O、Query-O、Balance-I，都是 JSON 字串），不改
 
-訊息格式（都是數字 list）
-  Action-I  （iPad → ）     [局號 r, 動作編號 seq, 動作 op, a, b]
-               op 1 送晶片(a=晶片編號)  2 送訊號(a=埠 0左/1右, b=電源 0上/1下)
-                  3 確認接通(a=我看到的訊號編號)  4 答題(a=圖示編號)  5 打招呼  6 搖 iPad 解除攻擊(a=攻擊編號)
-  RuleX-I   （pygame → ）   [r, 正確晶片, 已送晶片, 可以送訊號, 線路圖已開, 目前目標格, 訊號落點格, 訊號編號, 日誌已開, 正確答案, 目前攻擊編號(0=沒被攻擊)]
-  ResultX-O （→ pygame）    [r, seq, 結果碼, 值]   結果碼 1 送達 2 訊號落點 3 接通 4 答對 5 打招呼 6 解除攻擊 0 再試(值=原因) 9 重複
-  Window-I  （pygame → ）   [r, 窗口編號 w, 是否開啟]
-  Unlock-I  （iPad → ）     [r, w, 有沒有按]
-  Gate-O    （→ pygame）    [r, w, 是否成功, 還沒按的校區(位元 1=交大 2=陽明 4=台南)]
-  ViewX-I → View-O          [JSON 字串]  只是轉送畫面狀態，不經過函式
+連線
+  Burger.Evidence-I  --Join_Risk-->  ControlDesk.Verdict-O
+  ControlDesk.Alarm-I  ------------>  AlarmStation.Light-O   （別組的燈也接這條）
+  AlarmStation.Button-I  ---------->  ControlDesk.Ack-O      （別組的按鈕也接這條）
+  ControlDesk.CarEvent-I  --------->  DormLink.CarEvent-O    小車警報 → DormBot 傳 LINE
+  DormLink.CarReply-I  ------------>  ControlDesk.CarReply-O  LINE 上認領 → 燈熄
+  DormMeter.Balance-I  --Join_PowerLow-->  AlarmStation.PowerLow-O   餘額低於 100 元 → 警報站的燈慢閃
+  （DormBot 原本的兩條 Msg-I → Query-O、Balance-I → Msg-O 照舊，不在這個檔案裡）
 
-台下駭客（全班手機 → 筆電上的 relay.py 收集點擊 → 一個 Hackers 裝置）
-  Hack-I    （Hackers → ）  [r, 攻擊編號 hseq, 招式 kind, 目標校區 0交大/1陽明/2台南]
-               kind 1 畫面倒轉  2 雜訊干擾  3 禁言  5 偷時間
-  HackRule-I（pygame → ）   [r, 可以攻擊(不在冷卻中、次數沒用完), 可被鎖定的校區(位元 1=交大 2=陽明 4=台南)]
-  Attack-O  （→ pygame）    [r, hseq, kind, target, 1]  = 鎖定成功；pygame 預警 4 秒，資安中心沒擋才打中
-  HackView-I → HackView-O   [JSON 字串]  台下手機要看的狀態（冷卻、鎖定、防火牆、上一次攻擊）
+Evidence-I 的七個數字來自同一個時間窗（小車上的 evidence.py 算好），避免不同 IDF 的新舊資料混在一起。
+  session  小車程式每次啟動換一個號碼        seq      每送一次加 1
+  moving   正在前進（有速度指令或輪子在轉）   near     前方有東西太近（LiDAR）
+  impact   車身突然震一下（IMU）             stalled  叫它走、輪子卻沒動
+  contact  車頭觸板被壓下
+
+join 寫成可以直接貼進 IoTtalk GUI 的樣子：不 import、不用全域變數、不存狀態。
 """
 
 
-def room_join(action, rule):
-    """判斷某個校區「這一次」的動作對不對。三個校區共用同一份程式。"""
-    r, seq, op, a, b = [int(x) for x in action[:5]]
-    (rr, chip_ok, chip_sent, can_signal, map_open,
-     target, beam_cell, beam_id, log_open, answer, attacked) = [int(x) for x in rule[:11]]
-    if r != rr:
-        return None                      # 舊局的動作，忽略
-    if op == 1:                          # 送晶片給下一個校區
-        if chip_sent:
-            return [r, seq, 9, 0]
-        if a == chip_ok:
-            return [r, seq, 1, a]
-        return [r, seq, 0, 1]
-    if op == 2:                          # 用我的開關控制下一個校區的訊號
-        if not can_signal:
-            return [r, seq, 0, 2]
-        return [r, seq, 2, a * 2 + b]
-    if op == 3:                          # 確認我自己線路圖上的訊號打中目標
-        if not map_open or target < 0:
-            return [r, seq, 0, 3]
-        if a != beam_id:
-            return [r, seq, 0, 4]
-        if beam_cell == target:
-            return [r, seq, 3, target]
-        return [r, seq, 0, 5]
-    if op == 4:                          # 回答日誌題
-        if not log_open:
-            return [r, seq, 0, 6]
-        if a == answer:
-            return [r, seq, 4, a]
-        return [r, seq, 0, 7]
-    if op == 5:
-        return [r, seq, 5, 0]
-    if op == 6:                          # 搖 iPad，甩掉台下的攻擊（要是「這一次」的攻擊才算）
-        if not attacked or a != attacked:
-            return [r, seq, 0, 9]
-        return [r, seq, 6, a]
-    return [r, seq, 0, 8]
+def join_risk(ev):
+    """警報等級：0 正常、1 快撞了、2 被擋住、3 疑似碰撞、4 確定碰撞。flags 是原因（位元）。"""
+    session, seq, moving, near, impact, stalled, contact = [int(x) for x in ev[:7]]
+    flags = near * 1 + impact * 2 + stalled * 4 + contact * 8
+    if contact:
+        level = 4
+    elif impact:
+        level = 3
+    elif stalled:
+        level = 2
+    elif near and moving:
+        level = 1
+    else:
+        level = 0
+    return [session, seq, level, flags]
 
 
-def hack_join(hack, rule):
-    """台下駭客能不能鎖定這個校區：同一局、不在冷卻中、目標是可以被打的校區。"""
-    r, hseq, kind, target = [int(x) for x in hack[:4]]
-    rr, can_attack, eligible = [int(x) for x in rule[:3]]
-    if r != rr or not can_attack or kind not in (1, 2, 3, 5) or not 0 <= target <= 2:
+# ↓ 貼到 IoTtalk GUI 的版本（Join 的函式欄）。GUI 的寫法是 def run(*args)。
+# 七維的 IDF 進來時，可能是一個 list（args[0]）、多包一層的 list，也可能被攤開成七個參數；都接。
+# 上線前請用 GUI 的 Monitor 看一次實際收到的樣子。
+# GUI 的函式不能 import，而且函式一出錯（例如 NameError）整個專案的資料就停了（HW3 實測過），所以資料不對時回傳 None、不讓它出錯。
+GUI_JOIN_RISK = '''
+def run(*args):
+    ev = args
+    while len(ev) == 1 and isinstance(ev[0], (list, tuple)):
+        ev = ev[0]
+    try:
+        session, seq, moving, near, impact, stalled, contact = [int(x) for x in ev[:7]]
+    except Exception:
         return None
-    if not eligible >> target & 1:       # 剛被打過、或已經答完的校區不能再被鎖定
+    flags = near * 1 + impact * 2 + stalled * 4 + contact * 8
+    if contact:
+        level = 4
+    elif impact:
+        level = 3
+    elif stalled:
+        level = 2
+    elif near and moving:
+        level = 1
+    else:
+        level = 0
+    return [session, seq, level, flags]
+'''
+
+# ↓ 12/20 在 class.iottalk.tw 實測後「真的在用」的接法（Project: Car_project，連線名稱 Risk）。
+# 實測結果：
+#   1. IDF 那一欄的函式，回傳值只算「一個值」。上面 GUI_JOIN_RISK 回傳四個數字的 list 放在那裡，
+#      ODF 的 y2 = x2 就會出錯（IndexError: tuple index out of range），整個 Project 的資料停掉（Flush 變紅）。
+#   2. IDF 函式選 disabled 時，ODF 每一格的函式會收到攤開的七個數字（x1…x7）。
+# 所以 IDF 函式 = disabled；Verdict-O 的 y1 = x1（session）、y2 = x2（seq）、
+# y3 = carrisk_level（下面第一段）、y4 = carrisk_flags（下面第二段）。四格吃的是同一筆七個數字，不會新舊混在一起。
+# 函式名稱是全班共用的；伺服器上還留著一個沒在用的 carrisk_join（第一次試的那份）。
+GUI_ODF_LEVEL = '''
+def run(*args):
+    ev = args
+    while len(ev) == 1 and isinstance(ev[0], (list, tuple)):
+        ev = ev[0]
+    try:
+        moving, near, impact, stalled, contact = [int(x) for x in ev[2:7]]
+    except Exception:
+        return 0
+    if contact:
+        return 4
+    if impact:
+        return 3
+    if stalled:
+        return 2
+    if near and moving:
+        return 1
+    return 0
+'''
+
+GUI_ODF_FLAGS = '''
+def run(*args):
+    ev = args
+    while len(ev) == 1 and isinstance(ev[0], (list, tuple)):
+        ev = ev[0]
+    try:
+        near, impact, stalled, contact = [int(x) for x in ev[3:7]]
+    except Exception:
+        return 0
+    return near * 1 + impact * 2 + stalled * 4 + contact * 8
+'''
+
+
+LOW_BALANCE = 100       # 元；和 DormBot 的低餘額門檻相同
+
+
+def join_power_low(data):
+    """DormMeter 的 Balance-I（JSON 字串，裡面有 "balance": 812.5）→ 1 偏低、0 正常；看不懂或查詢失敗 → None（不改燈）。"""
+    s = data
+    while isinstance(s, (list, tuple)) and len(s) == 1:
+        s = s[0]
+    try:
+        s = str(s)
+        if '"ok":false' in s.replace(" ", ""):
+            return None
+        j = s.index(":", s.index('"balance"')) + 1
+        k = j
+        while k < len(s) and s[k] in " -.0123456789":
+            k += 1
+        return 1 if float(s[j:k]) < 100 else 0
+    except Exception:
         return None
-    return [r, hseq, kind, target, 1]
 
 
-def final_join(win, ua, ub, uc):
-    """三校區是否都在同一個解鎖窗口裡按下。"""
-    r, w, is_open = [int(x) for x in win[:3]]
-    if not is_open:
+# ↓ 貼到 IoTtalk GUI 的版本（DormMeter.Balance-I → AlarmStation.PowerLow-O 那條線）。
+# 不用 import json（不確定 GUI 能不能 import），直接從字串裡找 "balance" 後面的數字。
+GUI_JOIN_POWER_LOW = '''
+def run(*args):
+    s = args
+    while isinstance(s, (list, tuple)) and len(s) == 1:
+        s = s[0]
+    try:
+        s = str(s)
+        if '"ok":false' in s.replace(" ", ""):
+            return None
+        j = s.index(":", s.index('"balance"')) + 1
+        k = j
+        while k < len(s) and s[k] in " -.0123456789":
+            k += 1
+        return 1 if float(s[j:k]) < 100 else 0
+    except Exception:
         return None
-    missing = 0
-    for i, u in enumerate((ua, ub, uc)):
-        if not (int(u[0]) == r and int(u[1]) == w and int(u[2]) == 1):
-            missing = missing | (1 << i)
-    return [r, w, 1 if missing == 0 else 0, missing]
+'''
+
+LEVEL_NAME = ["正常", "快撞了", "被擋住", "疑似碰撞", "確定碰撞"]
+FLAG_NAME = [(1, "前方太近"), (2, "車身震動"), (4, "沒有前進"), (8, "觸板壓下")]
 
 
-# GUI 上的每一條線：in = [(Device Model, Feature)]，fn = join function（None = 直接轉送）
-LINKS = []
-for X in "ABC":
-    LINKS.append(dict(name=f"Join_{X}（{X} 的動作判定）",
-                      ins=[(f"Campus{X}", "Action-I"), ("CampusCore", f"Rule{X}-I")],
-                      fn=room_join, outs=[("CampusCore", f"Result{X}-O")]))
-    LINKS.append(dict(name=f"View_{X}（畫面轉送）",
-                      ins=[("CampusCore", f"View{X}-I")], fn=None,
-                      outs=[(f"Campus{X}", "View-O")]))
-LINKS.append(dict(name="Join_Final（三校區同時解鎖）",
-                  ins=[("CampusCore", "Window-I"), ("CampusA", "Unlock-I"),
-                       ("CampusB", "Unlock-I"), ("CampusC", "Unlock-I")],
-                  fn=final_join, outs=[("CampusCore", "Gate-O")]))
-LINKS.append(dict(name="Join_Hack（台下攻擊判定）",
-                  ins=[("Hackers", "Hack-I"), ("CampusCore", "HackRule-I")],
-                  fn=hack_join, outs=[("CampusCore", "Attack-O")]))
-LINKS.append(dict(name="HackView（台下手機畫面轉送）",
-                  ins=[("CampusCore", "HackView-I")], fn=None,
-                  outs=[("Hackers", "HackView-O")]))
+def reasons(flags):
+    return [name for bit, name in FLAG_NAME if int(flags) & bit]
+
+
+LINKS = [
+    dict(name="Join_Risk（算警報等級）", ins=[("Burger", "Evidence-I")], outs=[("ControlDesk", "Verdict-O")], fn=join_risk),
+    dict(name="Alarm（警報 → 燈）", ins=[("ControlDesk", "Alarm-I")], outs=[("AlarmStation", "Light-O")], fn=None),
+    dict(name="Ack（按鈕 → 認領）", ins=[("AlarmStation", "Button-I")], outs=[("ControlDesk", "Ack-O")], fn=None),
+    dict(name="CarEvent（小車警報 → DormBot）", ins=[("ControlDesk", "CarEvent-I")], outs=[("DormLink", "CarEvent-O")], fn=None),
+    dict(name="CarReply（DormBot 收到／LINE 認領）", ins=[("DormLink", "CarReply-I")], outs=[("ControlDesk", "CarReply-O")], fn=None),
+    dict(name="Join_PowerLow（電費偏低 → 燈慢閃）", ins=[("DormMeter", "Balance-I")], outs=[("AlarmStation", "PowerLow-O")], fn=join_power_low),
+]
